@@ -121,6 +121,14 @@ it("does not show Add next page button in readOnly mode", async () => {
   expect(screen.queryByTestId("music-add-page")).not.toBeInTheDocument();
 });
 
+it("offers Delete page on the music surface and delegates to the existing confirmation flow", async () => {
+  const onDelete = jest.fn();
+  render(<InkCanvas pagePath={SIBLINGS[1].path} title={SIBLINGS[1].title} music onDeleteMusicPage={onDelete} />);
+  const button = await screen.findByTestId("music-delete-page");
+  fireEvent.click(button);
+  expect(onDelete).toHaveBeenCalledTimes(1);
+});
+
 // --- Chain anchor / grouping logic (SN-417 reviewer fix) ---
 
 describe("musicChainAnchor", () => {

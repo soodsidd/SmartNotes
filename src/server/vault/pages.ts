@@ -2402,6 +2402,27 @@ export async function deletePage(pagePath: string) {
   const page = await readPageDocument(pagePath);
   const { absolutePath, relativePath } = resolveVaultPath(pagePath, "page");
 
+  // Continuations use the first music page as their parent/chain anchor. If
+  // that page is deleted, promote the next page so the remaining song stays
+  // visible and its Previous/Next navigation still has a shared anchor.
+  if (page.metadata.note_type === "music" && !page.metadata.parent_id) {
+    const { tree } = await readVaultTree({ skipCache: true });
+    const containerPages = tree.flatMap((notebook) => [
+      ...notebook.pages,
+      ...notebook.sections.flatMap((section) => section.pages),
+    ]);
+    const continuations = containerPages.filter((candidate) =>
+      candidate.noteType === "music" && candidate.parentId === relativePath
+    );
+    const promoted = continuations[0];
+    if (promoted) {
+      await nestPage({ path: promoted.path, parentId: null });
+      for (const continuation of continuations.slice(1)) {
+        await nestPage({ path: continuation.path, parentId: promoted.path });
+      }
+    }
+  }
+
   // Linked designs: remove SN metadata/sidecars only — never delete the ordinary HTML.
   if (page.designLinked) {
     await removeDesignLinkSidecar(absolutePath);

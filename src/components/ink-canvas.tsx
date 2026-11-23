@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { flushSync } from "react-dom";
-import { ChevronLeft, ChevronRight, Eraser, FilePlus, Fingerprint, Grid2X2, Maximize2, Menu, Minimize2, MousePointer2, PenLine, Printer, Redo2, Undo2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, Eraser, FilePlus, Fingerprint, Grid2X2, Maximize2, Menu, Minimize2, MousePointer2, PenLine, Printer, Redo2, Trash2, Undo2 } from "lucide-react";
 import type { InkBackgroundMode } from "@/lib/api/ink";
 import { MusicStaff, MUSIC_PAPER_HEIGHT, MUSIC_PAPER_WIDTH } from "@/components/music-staff";
 import { logDrawEvent } from "@/lib/draw-mode-debug";
@@ -61,12 +61,13 @@ export interface InkCanvasProps {
   onAddMusicPage?: () => void;
   /** SN-417: navigate to another page in this song. */
   onNavigateMusicPage?: (pagePath: string) => void;
+  onDeleteMusicPage?: () => void;
   musicPlaying?: boolean;
   onMusicPlayingChange?: (playing: boolean) => void;
 }
 
 const InkCanvasInner = React.forwardRef<InkCanvasHandle, InkCanvasProps>(function InkCanvasInner(
-  { pagePath, inkEngine = DEFAULT_INK_ENGINE, handleRef, title, onOpenSidebar, onSaveStatusChange, previewSidecarJson, readOnly = false, music = false, musicSiblings, musicPageIndex, onAddMusicPage, onNavigateMusicPage, musicPlaying = false, onMusicPlayingChange },
+  { pagePath, inkEngine = DEFAULT_INK_ENGINE, handleRef, title, onOpenSidebar, onSaveStatusChange, previewSidecarJson, readOnly = false, music = false, musicSiblings, musicPageIndex, onAddMusicPage, onNavigateMusicPage, onDeleteMusicPage, musicPlaying = false, onMusicPlayingChange },
   ref
 ) {
   const sidecar = inkSidecars[inkEngine].note;
@@ -521,6 +522,7 @@ const InkCanvasInner = React.forwardRef<InkCanvasHandle, InkCanvasProps>(functio
             {musicFullscreen ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
           </button>}
           {!musicPlaying && <button type="button" onClick={() => { void flushPending().then(() => window.print()).catch(() => {}); }} aria-label="Print music page" data-testid="music-print"><Printer className="size-4" /></button>}
+          {!musicPlaying && !readOnly && onDeleteMusicPage && <button type="button" onClick={onDeleteMusicPage} aria-label="Delete page" data-testid="music-delete-page"><Trash2 className="size-4" /></button>}
         </div>
         <div className="music-page__viewport" ref={musicViewportRef}>
           <div className="music-page__scaled" style={{ width: MUSIC_PAPER_WIDTH * musicScale, height: MUSIC_PAPER_HEIGHT * musicScale }}>
@@ -707,7 +709,7 @@ function InkOverlayBar({
  * A standalone Ink Note or Music page owns one editor and save lifecycle.
  */
 export const InkCanvas = React.forwardRef<InkCanvasHandle, InkCanvasProps>(function InkCanvas(
-  { pagePath, inkEngine, handleRef, title, onOpenSidebar, onSaveStatusChange, previewSidecarJson, readOnly, music, musicSiblings, musicPageIndex, onAddMusicPage, onNavigateMusicPage, musicPlaying, onMusicPlayingChange },
+  { pagePath, inkEngine, handleRef, title, onOpenSidebar, onSaveStatusChange, previewSidecarJson, readOnly, music, musicSiblings, musicPageIndex, onAddMusicPage, onNavigateMusicPage, onDeleteMusicPage, musicPlaying, onMusicPlayingChange },
   ref
 ) {
   return (
@@ -727,6 +729,7 @@ export const InkCanvas = React.forwardRef<InkCanvasHandle, InkCanvasProps>(funct
       musicPageIndex={musicPageIndex}
       onAddMusicPage={onAddMusicPage}
       onNavigateMusicPage={onNavigateMusicPage}
+      onDeleteMusicPage={onDeleteMusicPage}
       musicPlaying={musicPlaying}
       onMusicPlayingChange={onMusicPlayingChange}
     />
