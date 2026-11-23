@@ -20,6 +20,8 @@ import {
 import { applyKeyNoteFlag, isKeyNoteFlag } from "@/lib/key-note";
 import { applyPageLinesMetadata, normalizePageLines } from "@/lib/page-lines";
 import { applyMainFlowWidthMetadata, normalizeMainFlowWidth } from "@/lib/main-flow-width";
+import { MUSIC_DENSITY_METADATA_KEY, normalizeMusicDensity, type MusicDensity } from "@/lib/music-density";
+import { musicChainAnchor } from "@/lib/music-chain";
 import { withNotebookLanguageDefault } from "@/lib/notebook-language";
 import type { FrontmatterData, FrontmatterValue, NoteType, VaultNotebook, VaultPageDocument, VaultPageSummary } from "./types";
 import { deletePageVersions, movePageVersions } from "./versions";
@@ -1915,6 +1917,13 @@ export async function createPage(input: CreatePageInput) {
     ...(noteType !== "text" ? { note_type: noteType } : {}),
     ...(parentId ? { parent_id: parentId } : {}),
   };
+  if (noteType === "music" && parentId) {
+    const anchor = await readPage(parentId);
+    const inheritedDensity = normalizeMusicDensity(anchor.metadata[MUSIC_DENSITY_METADATA_KEY]);
+    if (anchor.metadata.note_type === "music" && inheritedDensity !== "normal") {
+      baseMetadata[MUSIC_DENSITY_METADATA_KEY] = inheritedDensity;
+    }
+  }
   const metadata: FrontmatterData =
     noteType === "text" && input.pageLines
       ? applyPageLinesMetadata(baseMetadata, normalizePageLines(input.pageLines))
@@ -2184,6 +2193,21 @@ export async function setPageLines(input: SetPageLinesInput) {
   await writeAtomically(absolutePath, serialized);
   invalidateVaultCache();
   return buildPageDocument(relativePath, serialized);
+}
+
+/** Store one presentation preset on every page in the song, preserving page bodies and ink sidecars. */
+export async function setMusicDensity(pagePath: string, density: MusicDensity) {
+  const active = await readPage(pagePath);
+  if (active.metadata.note_type !== "music") throw new VaultError("INVALID_INPUT", "Density is available for music pages only.", 400);
+  const anchor = musicChainAnchor({ path: active.path, parentId: typeof active.metadata.parent_id === "string" ? active.metadata.parent_id : null });
+  const directory = path.posix.dirname(active.path);
+  const { tree } = await readVaultTree({ skipCache: true });
+  const pages = tree.flatMap((notebook) => [...notebook.pages, ...notebook.sections.flatMap((section) => section.pages)]);
+  const chain = pages.filter((page) => page.noteType === "music" && path.posix.dirname(page.path) === directory && musicChainAnchor(page) === anchor);
+  for (const page of chain) {
+    await updatePageMetadata(page.path, { [MUSIC_DENSITY_METADATA_KEY]: density === "normal" ? undefined : density });
+  }
+  return readPage(pagePath);
 }
 
 export interface SetPageMainFlowWidthInput {

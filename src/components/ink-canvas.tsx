@@ -5,6 +5,7 @@ import { flushSync } from "react-dom";
 import { ChevronLeft, ChevronRight, Eraser, FilePlus, Fingerprint, Grid2X2, Maximize2, Menu, Minimize2, MousePointer2, PenLine, Printer, Redo2, Trash2, Undo2 } from "lucide-react";
 import type { InkBackgroundMode } from "@/lib/api/ink";
 import { MusicStaff, MUSIC_PAPER_HEIGHT, MUSIC_PAPER_WIDTH } from "@/components/music-staff";
+import type { MusicDensity } from "@/lib/music-density";
 import { logDrawEvent } from "@/lib/draw-mode-debug";
 import { registerReloadDrain } from "@/lib/reload-guard";
 import { InkEngineSurface } from "@/components/ink-engine-surface";
@@ -62,12 +63,15 @@ export interface InkCanvasProps {
   /** SN-417: navigate to another page in this song. */
   onNavigateMusicPage?: (pagePath: string) => void;
   onDeleteMusicPage?: () => void;
+  musicDensity?: MusicDensity;
+  musicDensityPending?: boolean;
+  onMusicDensityChange?: (density: MusicDensity) => void;
   musicPlaying?: boolean;
   onMusicPlayingChange?: (playing: boolean) => void;
 }
 
 const InkCanvasInner = React.forwardRef<InkCanvasHandle, InkCanvasProps>(function InkCanvasInner(
-  { pagePath, inkEngine = DEFAULT_INK_ENGINE, handleRef, title, onOpenSidebar, onSaveStatusChange, previewSidecarJson, readOnly = false, music = false, musicSiblings, musicPageIndex, onAddMusicPage, onNavigateMusicPage, onDeleteMusicPage, musicPlaying = false, onMusicPlayingChange },
+  { pagePath, inkEngine = DEFAULT_INK_ENGINE, handleRef, title, onOpenSidebar, onSaveStatusChange, previewSidecarJson, readOnly = false, music = false, musicSiblings, musicPageIndex, onAddMusicPage, onNavigateMusicPage, onDeleteMusicPage, musicDensity = "normal", musicDensityPending = false, onMusicDensityChange, musicPlaying = false, onMusicPlayingChange },
   ref
 ) {
   const sidecar = inkSidecars[inkEngine].note;
@@ -487,6 +491,13 @@ const InkCanvasInner = React.forwardRef<InkCanvasHandle, InkCanvasProps>(functio
               onClick={() => { if (previousMusicPage) onNavigateMusicPage?.(previousMusicPage.path); }}
             ><ChevronLeft className="size-4" /></button>
           )}
+          {!musicPlaying && !readOnly && onMusicDensityChange && (
+            <select className="music-page__density" aria-label="Music density" title="Music density" data-testid="music-density" value={musicDensity} disabled={musicDensityPending} onChange={(event) => onMusicDensityChange(event.target.value as MusicDensity)}>
+              <option value="normal">Normal</option>
+              <option value="compact">Compact</option>
+              <option value="dense">Dense</option>
+            </select>
+          )}
           <span className="music-page__name">{title || "Untitled music page"}</span>
           <span className="music-page__spacer" />
           {saveLabel && <span className="music-page__status">{saveLabel}</span>}
@@ -527,7 +538,7 @@ const InkCanvasInner = React.forwardRef<InkCanvasHandle, InkCanvasProps>(functio
         <div className="music-page__viewport" ref={musicViewportRef}>
           <div className="music-page__scaled" style={{ width: MUSIC_PAPER_WIDTH * musicScale, height: MUSIC_PAPER_HEIGHT * musicScale }}>
             <div className="music-page__paper" style={{ transform: `scale(${musicScale})` }}>
-              <MusicStaff title={title} />
+              <MusicStaff title={title} density={musicDensity} />
             </div>
             {/* Fullscreen and scrolling can move the paper between tldraw's bounds updates. */}
             <div
@@ -709,7 +720,7 @@ function InkOverlayBar({
  * A standalone Ink Note or Music page owns one editor and save lifecycle.
  */
 export const InkCanvas = React.forwardRef<InkCanvasHandle, InkCanvasProps>(function InkCanvas(
-  { pagePath, inkEngine, handleRef, title, onOpenSidebar, onSaveStatusChange, previewSidecarJson, readOnly, music, musicSiblings, musicPageIndex, onAddMusicPage, onNavigateMusicPage, onDeleteMusicPage, musicPlaying, onMusicPlayingChange },
+  { pagePath, inkEngine, handleRef, title, onOpenSidebar, onSaveStatusChange, previewSidecarJson, readOnly, music, musicSiblings, musicPageIndex, onAddMusicPage, onNavigateMusicPage, onDeleteMusicPage, musicDensity, musicDensityPending, onMusicDensityChange, musicPlaying, onMusicPlayingChange },
   ref
 ) {
   return (
@@ -730,6 +741,9 @@ export const InkCanvas = React.forwardRef<InkCanvasHandle, InkCanvasProps>(funct
       onAddMusicPage={onAddMusicPage}
       onNavigateMusicPage={onNavigateMusicPage}
       onDeleteMusicPage={onDeleteMusicPage}
+      musicDensity={musicDensity}
+      musicDensityPending={musicDensityPending}
+      onMusicDensityChange={onMusicDensityChange}
       musicPlaying={musicPlaying}
       onMusicPlayingChange={onMusicPlayingChange}
     />

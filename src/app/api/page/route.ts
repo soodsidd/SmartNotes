@@ -1,6 +1,7 @@
 import { setPageRole } from "@/server/vault/recipes";
 import { NextResponse } from "next/server";
-import { createPage, deletePage, movePage, nestPage, readPage, readPaperSnapshot, renamePage, savePage, setPageKeyNote, setPageLines, setPageMainFlowWidth, toApiPageDocument, updatePageMetadata } from "@/server/vault/pages";
+import { createPage, deletePage, movePage, nestPage, readPage, readPaperSnapshot, renamePage, savePage, setMusicDensity, setPageKeyNote, setPageLines, setPageMainFlowWidth, toApiPageDocument, updatePageMetadata } from "@/server/vault/pages";
+import { MUSIC_DENSITY_PRESETS } from "@/lib/music-density";
 import { JUPYTER_PAGE_WORKSPACE_KEY, pageWorkspaceRecord } from "@/lib/jupyter-page-workspace";
 import type { DeepWorkDescriptor } from "@/lib/deep-work";
 import { isBibliographyPath } from "@/lib/papers";
@@ -195,6 +196,16 @@ export async function PATCH(request: Request) {
         path: linesBody.path ?? "",
         pageLines: linesBody.pageLines,
       });
+      emitVaultSideEffects({ treeChanged: true });
+      return NextResponse.json({ page: toApiPageDocument(page) });
+    }
+
+    if (body.action === "musicDensity") {
+      const density = (body as { musicDensity?: unknown }).musicDensity;
+      if (typeof density !== "string" || !(density in MUSIC_DENSITY_PRESETS)) {
+        throw new VaultError("INVALID_INPUT", '"musicDensity" must be normal, compact, or dense.', 400);
+      }
+      const page = await setMusicDensity(body.path ?? "", density as keyof typeof MUSIC_DENSITY_PRESETS);
       emitVaultSideEffects({ treeChanged: true });
       return NextResponse.json({ page: toApiPageDocument(page) });
     }

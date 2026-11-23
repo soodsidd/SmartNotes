@@ -41,6 +41,23 @@ it("shows Add next page button on a music page", async () => {
   expect(onAdd).toHaveBeenCalledTimes(1);
 });
 
+it("offers density presets on an editable inked page and renders the chosen layout", async () => {
+  const onChange = jest.fn();
+  const { rerender } = render(
+    <InkCanvas pagePath={SIBLINGS[0].path} title="Song" music musicDensity="normal" onMusicDensityChange={onChange} />
+  );
+  await waitFor(() => expect(screen.getByTestId("music-density")).toBeInTheDocument());
+  const inkSurface = screen.getByTestId("mock-ink-surface");
+  fireEvent.change(screen.getByLabelText("Music density"), { target: { value: "dense" } });
+  expect(onChange).toHaveBeenCalledWith("dense");
+  rerender(<InkCanvas pagePath={SIBLINGS[0].path} title="Song" music musicDensity="dense" onMusicDensityChange={onChange} />);
+  expect(screen.getByLabelText("dense grand staff music paper")).toBeInTheDocument();
+  expect(screen.getByTestId("mock-ink-surface")).toBe(inkSurface);
+  rerender(<InkCanvas pagePath={SIBLINGS[0].path} title="Song" music musicDensity="normal" onMusicDensityChange={onChange} />);
+  expect(screen.getByLabelText("normal grand staff music paper")).toBeInTheDocument();
+  expect(screen.getByTestId("mock-ink-surface")).toBe(inkSurface);
+});
+
 it("does not show Prev/Next buttons for a single-page song", async () => {
   render(
     <InkCanvas

@@ -3138,6 +3138,10 @@ mark {
 .music-page__page-indicator { font-size: .75rem; color: var(--muted-foreground); flex-shrink: 0; white-space: nowrap; }
 .music-page__bar button:disabled { opacity: 0.35; cursor: not-allowed; }
 .music-page__bar button:disabled:hover { background: transparent; }
+.music-page__bar { overflow-x: auto; }
+.music-page__density { flex: none; height: 44px; max-width: 6rem; padding: 0 .5rem; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); color: var(--foreground); font-size: .875rem; }
+.music-page__density:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.music-page__density:disabled { opacity: .35; cursor: not-allowed; }
 .music-page__bar .music-page__play { width: auto; padding-inline: .75rem; font-size: .875rem; background: var(--secondary); white-space: nowrap; }
 .music-page__bar .music-page__play:hover { background: var(--accent); color: var(--accent-foreground); }
 .music-page__viewport { flex: 1; min-height: 0; overflow: auto; padding: 1rem .5rem; background: var(--muted); display: flex; flex-direction: column; align-items: safe center; }

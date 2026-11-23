@@ -19,6 +19,8 @@ added. Keyboard focus uses the existing `--ring` token.
 
 **SN-426 Delete page:** The trash icon reuses the top-bar 44px button, `--foreground` icon color, `--secondary` hover, and `--ring` focus outline on desktop and mobile. Confirmation uses the existing page-delete dialog. No new tokens were added.
 
+**SN-427 density:** The Normal / Compact / Dense select uses the existing top-bar 44px touch height, 14px text, 8px padding, `--surface`, `--foreground`, `--border`, `--ring`, and `--radius-md`. Its 6rem maximum width keeps the control compact. On narrow screens the toolbar scrolls horizontally so every control remains reachable. Normal preserves the five original systems and their 194px spacing; Compact draws six systems with three measures each at 160px spacing; Dense draws seven systems with four measures each at 137px spacing. Compact and Dense use fixed staff line spacing of 10px and 8px respectively, with proportional clefs. These are printable artwork metrics within the same 794 × 1123 paper, not new app theme tokens.
+
 **SN-418 Play mode:** The Play mode action uses the top-bar 44px height and a 14px label. Previous and Next each take half the footer width and have a minimum 56px touch height, 20px chevrons, and 14px labels. The footer reuses the 8px gap and padding, with bottom padding respecting the device safe area. In editing mode, extra bottom padding lets Add next page scroll above the fixed ink dock. The controls use `--surface`, `--secondary`, `--foreground`, `--accent`, `--accent-foreground`, `--border`, `--radius-md`, and `--ring`. No new tokens were added.
 
 ## Dictation mic (SN-406)

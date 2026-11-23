@@ -431,6 +431,7 @@ import { cn } from "@/lib/utils";
 import type { PageComment } from "@/lib/comment-types";
 import { isPageKeyNote, keyNoteMenuLabel } from "@/lib/key-note";
 import { filterMusicChain, musicChainAnchor } from "@/lib/music-chain";
+import { MUSIC_DENSITY_METADATA_KEY, normalizeMusicDensity, type MusicDensity } from "@/lib/music-density";
 import {
   PAGE_LINES_METADATA_KEY,
   applyPageLinesMetadata,
@@ -1830,6 +1831,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     [activeMusicSiblings, draft]
   );
   const activeMusicAnchor = draft?.noteType === "music" ? musicChainAnchor(draft) : null;
+  const [musicDensityPending, setMusicDensityPending] = React.useState(false);
 
   React.useEffect(() => {
     if (playingMusicAnchor && activeMusicAnchor !== playingMusicAnchor) setPlayingMusicAnchor(null);
@@ -5810,6 +5812,33 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     void handleCreatePage(target, "music");
   }, [handleCreatePage]);
 
+  const handleMusicDensityChange = React.useCallback(async (density: MusicDensity) => {
+    const current = draftRef.current;
+    if (!current || current.noteType !== "music") return;
+    const pagePath = current.path;
+    const previous = normalizeMusicDensity(current.metadata?.[MUSIC_DENSITY_METADATA_KEY]);
+    if (previous === density) return;
+    setMusicDensityPending(true);
+    setDraft((page) => page?.path === pagePath ? { ...page, metadata: { ...page.metadata, [MUSIC_DENSITY_METADATA_KEY]: density } } : page);
+    try {
+      await flushSaveRef.current();
+      const response = await vaultWriteFetch("/api/page", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "musicDensity", path: pagePath, musicDensity: density }),
+      });
+      if (!response.ok) throw new Error(await readErrorMessage(response, "Failed to update music density."));
+      for (const sibling of filterMusicChain(allPages, current)) {
+        syncTreePage(sibling.path, (page) => ({ ...page, metadata: { ...page.metadata, [MUSIC_DENSITY_METADATA_KEY]: density } }));
+      }
+    } catch (error) {
+      setDraft((page) => page?.path === pagePath ? { ...page, metadata: { ...page.metadata, [MUSIC_DENSITY_METADATA_KEY]: previous } } : page);
+      toast.error(error instanceof Error ? error.message : "Failed to update music density.");
+    } finally {
+      setMusicDensityPending(false);
+    }
+  }, [allPages, syncTreePage]);
+
   /** SN-417: create the next page in a song immediately after the current music page. */
   const handleCreateMusicContinuation = React.useCallback(async () => {
     const currentDraft = draftRef.current;
@@ -8196,6 +8225,9 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
                   onAddMusicPage={draft.noteType === "music" && !activeVersionPreview ? handleCreateMusicContinuation : undefined}
                   onNavigateMusicPage={draft.noteType === "music" && !activeVersionPreview ? (pagePath) => { void openPage(pagePath); } : undefined}
                   onDeleteMusicPage={draft.noteType === "music" && !activeVersionPreview ? () => handleDeletePageDialog(draft.path, draft.title) : undefined}
+                  musicDensity={draft.noteType === "music" ? normalizeMusicDensity(draft.metadata?.[MUSIC_DENSITY_METADATA_KEY]) : undefined}
+                  musicDensityPending={musicDensityPending}
+                  onMusicDensityChange={draft.noteType === "music" && !activeVersionPreview ? handleMusicDensityChange : undefined}
                   onSaveStatusChange={(status) => {
                     if (activeVersionPreview) return;
                     if (status === "saving") setSaveState("saving");
