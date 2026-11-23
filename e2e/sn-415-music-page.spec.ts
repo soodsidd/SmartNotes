@@ -1,4 +1,6 @@
 import { test, expect } from "@playwright/test";
+import fs from "node:fs/promises";
+import path from "node:path";
 import {
   readNoteInk,
   renderedStrokeSelector,
@@ -9,6 +11,41 @@ import {
 } from "./annotation-ink-parity";
 
 useAnnotationInkEngine();
+
+test("SN-427: density presets persist and restore the exact paper layout", async ({ page }) => {
+  test.setTimeout(120_000);
+  const evidenceDir = path.join(process.cwd(), "evidence", "SN-427");
+  await fs.mkdir(evidenceDir, { recursive: true });
+  for (const [label, width, height] of [["desktop", 1024, 768], ["mobile", 390, 844]] as const) {
+    await page.setViewportSize({ width, height });
+    const response = await page.request.post("/api/page", {
+      data: { sectionPath: "Personal Notebook/Quick Notes", title: `sn427-${label}-${Date.now()}`, noteType: "music" },
+    });
+    expect(response.status()).toBe(201);
+    const { page: created } = await response.json() as { page: { path: string } };
+    try {
+      await page.goto(`/?page=${encodeURIComponent(created.path)}`);
+      const music = page.getByTestId("music-page");
+      const density = music.getByLabel("Music density");
+      const paper = music.locator(".music-page__paper");
+      await expect(density).toBeVisible();
+      const screenshots: Record<string, Buffer> = {};
+      for (const [preset, lineCount] of [["normal", 50], ["compact", 72], ["dense", 91]] as const) {
+        await density.selectOption(preset);
+        await expect(music.locator(".music-staff__line")).toHaveCount(lineCount);
+        const screenshot = await paper.screenshot({ path: path.join(evidenceDir, `${label}-${preset}.png`) });
+        screenshots[preset] = screenshot;
+      }
+      await page.reload();
+      await expect(density).toHaveValue("dense");
+      await density.selectOption("normal");
+      await expect(music.locator(".music-staff__line")).toHaveCount(50);
+      expect(await paper.screenshot()).toEqual(screenshots.normal);
+    } finally {
+      await page.request.delete(`/api/page?path=${encodeURIComponent(created.path)}`);
+    }
+  }
+});
 
 test("SN-418: large touch targets flip pages in fullscreen Play mode and keep fresh ink", async ({ browser, baseURL }) => {
   test.setTimeout(120_000);
