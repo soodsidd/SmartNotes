@@ -8195,6 +8195,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
                   onMusicPlayingChange={activeMusicAnchor && !activeVersionPreview ? (playing) => setPlayingMusicAnchor(playing ? activeMusicAnchor : null) : undefined}
                   onAddMusicPage={draft.noteType === "music" && !activeVersionPreview ? handleCreateMusicContinuation : undefined}
                   onNavigateMusicPage={draft.noteType === "music" && !activeVersionPreview ? (pagePath) => { void openPage(pagePath); } : undefined}
+                  onDeleteMusicPage={draft.noteType === "music" && !activeVersionPreview ? () => handleDeletePageDialog(draft.path, draft.title) : undefined}
                   onSaveStatusChange={(status) => {
                     if (activeVersionPreview) return;
                     if (status === "saving") setSaveState("saving");

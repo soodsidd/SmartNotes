@@ -1945,6 +1945,8 @@ The page file stores `note_type: music`. `MusicStaff` renders in fixed 794 × 11
 
 The sidebar uses a music icon. Text page lines and rich-text export remain text-only. `tests/music-page-vault.test.ts` covers creation, frontmatter, tree propagation, and ink persistence; `tests/music-page-view.test.tsx` covers the full-screen toggle; `tests/music-page-continuation.test.tsx` covers Add next page, Prev/Next visibility, disabled state, navigation callbacks, and readOnly suppression; `e2e/sn-415-music-page.spec.ts` checks ink reload and screen/print alignment at tablet width, strokes on scaled-down paper, continuation ordering, and touch page turns while preserving fullscreen and recently written ink. The paper's fixed artwork values are documented in `Docs/design-system/README.md`.
 
+**Delete control (SN-426):** An editable music page shows a 44px Delete page button in its top bar on desktop and mobile. The button opens the same confirmation dialog used by the page tree. Confirming deletes only that page and navigates to the next available page, or the previous page at the end. When deleting the first page of a multi-page song, the server promotes the next music page to the top-level chain anchor and points the other continuations to it before removing the original; deleting a middle page leaves the remaining parent links unchanged.
+
 ## 15. Text Page Annotations
 
 **Plain English:** Stylus ink on text pages is a separate layer, not mixed into the HTML body. Each engine keeps its own annotation sidecar beside the page. You enter Draw mode from the format ribbon pen icon; the draw toolbar **X** exit control returns to typing. Ink notes open a standalone canvas as described in section 14.
