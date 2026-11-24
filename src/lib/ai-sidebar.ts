@@ -315,6 +315,7 @@ export function getAiProviderModelOptions(models: string[] | undefined, activeMo
 export function buildAiTurnRequest(params: {
   turnId?: string;
   threadKey?: string;
+  resumeTurnId?: string;
   message: string;
   history: AiTurnRequestMessage[];
   pageContext: string;
@@ -330,6 +331,7 @@ export function buildAiTurnRequest(params: {
   const payload: {
     turn_id?: string;
     thread_key?: string;
+    resume_turn_id?: string;
     message: string;
     history: AiTurnRequestMessage[];
     page_context: string;
@@ -359,6 +361,9 @@ export function buildAiTurnRequest(params: {
   }
   if (threadKey) {
     payload.thread_key = threadKey;
+  }
+  if (params.resumeTurnId) {
+    payload.resume_turn_id = params.resumeTurnId;
   }
 
   if (providerId) {
@@ -491,6 +496,10 @@ export function buildCompanionAppMessagePrompt(params: {
 }
 
 export type AiScope = "whole" | "section" | "page_tree" | "parent_context";
+
+export function isAiScope(value: unknown): value is AiScope {
+  return value === "whole" || value === "section" || value === "page_tree" || value === "parent_context";
+}
 
 export interface AiScopeOption {
   value: AiScope;
@@ -747,6 +756,8 @@ export interface CompanionStoredMessage {
   content: string;
   modelLabel?: string;
   errorMessage?: string | null;
+  resumeTurnId?: string;
+  continuityNotice?: string;
   timeline?: AiSidebarTimelineEntry[];
 }
 
@@ -1132,6 +1143,12 @@ function normalizeStoredMessage(value: unknown): CompanionStoredMessage | null {
   }
   if (typeof record.errorMessage === "string") {
     message.errorMessage = record.errorMessage;
+  }
+  if (role === "assistant" && typeof record.resumeTurnId === "string") {
+    message.resumeTurnId = record.resumeTurnId;
+  }
+  if (role === "assistant" && typeof record.continuityNotice === "string") {
+    message.continuityNotice = record.continuityNotice;
   }
   if (Array.isArray(record.timeline)) {
     message.timeline = record.timeline as AiSidebarTimelineEntry[];

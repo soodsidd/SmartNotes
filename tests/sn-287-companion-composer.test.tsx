@@ -71,6 +71,42 @@ function renderCompanion(overrides: Partial<React.ComponentProps<typeof AiSideba
 
 const input = () => screen.getByTestId("ai-input") as HTMLTextAreaElement;
 
+it.each([false, true])("gates Continue until a Deep Work conversation is selected and loaded (mobile=%s)", async (mobile) => {
+  const onSubmit = jest.fn();
+  const onScopeChange = jest.fn();
+  const view = renderCompanion({
+    mobile, onSubmit, onScopeChange,
+    activeScope: null,
+    scopeLabel: "Choose conversation",
+    scopeOptions: [{ value: "whole", label: "Whole note" }, { value: "page_tree", label: "Page tree" }],
+    initialComposerDraft: "Continue",
+    disabled: true,
+    conversationStatus: "Choose a Companion conversation to continue.",
+  });
+
+  expect(screen.getByRole("status").textContent).toContain("Choose a Companion conversation");
+  expect(input().disabled).toBe(true);
+  const send = screen.getByTestId("ai-send-btn") as HTMLButtonElement;
+  expect(send.disabled).toBe(true);
+  fireEvent.click(send);
+  fireEvent.keyDown(input(), { key: "Enter" });
+  expect(onSubmit).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole("button", { name: "Choose conversation" }));
+  const whole = await screen.findByRole("menuitemradio", { name: /Whole note/ });
+  expect(whole.getAttribute("aria-checked")).toBe("false");
+  fireEvent.click(screen.getByRole("menuitemradio", { name: /Page tree/ }));
+  expect(onScopeChange).toHaveBeenCalledWith("page_tree");
+  expect(onSubmit).not.toHaveBeenCalled();
+
+  const selected = { activeScope: "page_tree" as const, scopeLabel: "Page tree" };
+  view.rerenderWith({ ...selected, conversationStatus: "Loading the Companion conversation…" });
+  expect(send.disabled).toBe(true);
+  view.rerenderWith({ ...selected, disabled: false, conversationStatus: undefined });
+  fireEvent.click(send);
+  expect(onSubmit).toHaveBeenCalledWith("Continue", []);
+});
+
 describe("SN-287 resolveComposerEnterAction", () => {
   it("submits a plain desktop Enter on an idle composer", () => {
     expect(resolveComposerEnterAction({ key: "Enter" })).toBe("submit");

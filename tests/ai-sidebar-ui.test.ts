@@ -179,7 +179,7 @@ describe("Paste-to-attach", () => {
     // SN-287: the empty-send guard is separate so a blocked (busy/unavailable)
     // composer send is retained as a failed send instead of silently dropped.
     expect(notebookShellSrc).toContain("if (!prompt.trim() && !hasUploadedAttachment) {");
-    expect(notebookShellSrc).toMatch(/!draft \|\|\s+\(activeProjectWorkspace && !workspaceSession\?\.capability\) \|\|\s+busyOnSubmitThread/);
+    expect(notebookShellSrc).toMatch(/!draft \|\|\s+!deepWorkReadyToSend \|\|\s+busyOnSubmitThread/);
     expect(notebookShellSrc).toContain("isTurnActive: displayedTurnActive");
     expect(notebookShellSrc).toContain("threadKey: submitThreadKey");
   });
@@ -204,7 +204,7 @@ describe("Paste-to-attach", () => {
     );
     expect(NOTEBOOK_SHELL_SRC).toContain("finalizeActiveTurn({ persistTranscript: true });");
     expect(NOTEBOOK_SHELL_SRC).toContain(
-      "pendingTerminalTurnPersistRef.current = { ...context, turnId };"
+      "pendingTerminalTurnPersistRef.current = { ...context, turnId, keep: keepConversationRef.current };"
     );
   });
 
@@ -354,7 +354,7 @@ describe("AI sidebar cancel wiring", () => {
     expect(NOTEBOOK_SHELL_SRC).toContain("onSystemPromptSave: persistAiSystemPrompt");
     expect(NOTEBOOK_SHELL_SRC).toContain("systemPrompt: aiSystemPrompt");
     expect(NOTEBOOK_SHELL_SRC).toContain("defaultSystemPrompt: aiDefaultSystemPrompt");
-    expect(NOTEBOOK_SHELL_SRC).toContain("onScopeChange: setAiScope");
+    expect(NOTEBOOK_SHELL_SRC).toContain("onScopeChange: handleAiScopeChange");
     expect(NOTEBOOK_SHELL_SRC).toContain("scopeOptions: aiScopeOptions");
   });
 });
@@ -460,9 +460,17 @@ describe("Companion Keep conversation toggle (SN-80)", () => {
   });
 
   it("discovers and reconciles active turns across restored scope selection", () => {
-    expect(NOTEBOOK_SHELL_SRC).toContain('fetch("/api/chat/history?all_scopes=1"');
+    expect(NOTEBOOK_SHELL_SRC).toContain("/api/chat/history?all_scopes=1${workspaceQuery}");
     expect(NOTEBOOK_SHELL_SRC).toContain("findCompanionActiveTurn(");
-    expect(NOTEBOOK_SHELL_SRC).toContain("setAiScope(targetScope)");
+    expect(NOTEBOOK_SHELL_SRC).toContain("if (!workspaceCapability) setVaultAiScope(targetScope)");
+    expect(NOTEBOOK_SHELL_SRC).toContain("disabled: !draft || !deepWorkReadyToSend");
+  });
+
+  it("keeps Deep Work unbound and blocks submit while a scope choice is pending", () => {
+    expect(NOTEBOOK_SHELL_SRC).toContain('activeProjectWorkspace && !restoredWorkspaceScope ? "" : companionThreadAddress.storePath');
+    expect(NOTEBOOK_SHELL_SRC).toContain("activeScope: activeProjectWorkspace ? restoredWorkspaceScope ?? null : aiScope");
+    expect(NOTEBOOK_SHELL_SRC).toContain("const deepWorkReadyToSend = deepWorkTranscriptReady &&");
+    expect(NOTEBOOK_SHELL_SRC).toMatch(/if \(\s*!draft \|\|\s*!deepWorkReadyToSend \|\|\s*busyOnSubmitThread\s*\)/);
   });
 });
 

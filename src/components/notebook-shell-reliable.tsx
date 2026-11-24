@@ -338,7 +338,9 @@ import {
   deleteCompanionSessions,
   fetchCompanionPageContext,
   fetchCompanionSessions,
+  restoreDeepWorkCompanionScope,
   saveCompanionSessions,
+  saveDeepWorkCompanionScope,
 } from "@/lib/api/companion";
 import {
   cancelCompanionCellWake,
@@ -558,6 +560,8 @@ function toStoredCompanionMessages(messages: AiSidebarMessage[]): CompanionStore
       if (message.errorMessage) {
         stored.errorMessage = message.errorMessage;
       }
+      if (message.resumeTurnId) stored.resumeTurnId = message.resumeTurnId;
+      if (message.continuityNotice) stored.continuityNotice = message.continuityNotice;
       if (message.timeline && message.timeline.length > 0) {
         stored.timeline = message.timeline;
       }
@@ -572,6 +576,8 @@ function fromStoredCompanionMessages(messages: CompanionStoredMessage[]): AiSide
     content: message.content,
     modelLabel: message.modelLabel,
     errorMessage: message.errorMessage ?? null,
+    resumeTurnId: message.resumeTurnId,
+    continuityNotice: message.continuityNotice,
     timeline: message.timeline,
     isStreaming: false,
   }));
@@ -1059,8 +1065,14 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     },
     []
   );
-  const [aiScope, setAiScope] = React.useState<AiScope>("whole");
-  const [keepConversation, setKeepConversation] = React.useState(false);
+  const [vaultAiScope, setVaultAiScope] = React.useState<AiScope>("whole");
+  const [workspaceAiScope, setWorkspaceAiScope] = React.useState<{ capability: string; scope: AiScope | null } | null>(null);
+  const [checkedWorkspaceThread, setCheckedWorkspaceThread] = React.useState<string | null>(null);
+  const workspaceCapability = activeProjectWorkspace ? workspaceSession?.capability : undefined;
+  const workspaceScopeSelection = workspaceAiScope?.capability === workspaceCapability ? workspaceAiScope?.scope : undefined;
+  const workspaceScopeWriteRef = React.useRef<Promise<void>>(Promise.resolve());
+  const [vaultKeepConversation, setKeepConversation] = React.useState(false);
+  const keepConversation = Boolean(activeProjectWorkspace) || vaultKeepConversation;
   // SN-356: Companion threads whose owner ticked "Computer" access. In-memory
   // only (never persisted) so every reload / new session starts disarmed.
   const [computerAccessThreads, setComputerAccessThreads] = React.useState<ReadonlySet<string>>(() => new Set());
@@ -1348,10 +1360,10 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   const activeTurnLastSeqRef = React.useRef(-1);
   // Page + scope the in-flight turn belongs to (for durable pointer cleanup).
   const activeTurnContextRef = React.useRef<{ path: string; scopeKey: string } | null>(null);
-  const pendingTerminalTurnPersistRef = React.useRef<{ path: string; scopeKey: string; turnId: string } | null>(null);
+  const pendingTerminalTurnPersistRef = React.useRef<{ path: string; scopeKey: string; turnId: string; keep: boolean } | null>(null);
   // Dedupe reattach discovery so we probe the durable pointer once per page+scope.
   const reattachDiscoveryKeyRef = React.useRef<string | null>(null);
-  const prevCompanionDisposeRef = React.useRef<{ path: string | null; scopeKey: string }>({
+  const prevCompanionDisposeRef = React.useRef<{ path: string | null; scopeKey: string; deepWork?: boolean }>({
     path: null,
     scopeKey: "whole",
   });
@@ -1788,8 +1800,6 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
 
     return getSectionMarkdown(draft.content, aiSectionContext?.index ?? 0);
   }, [aiSectionContext?.index, draft]);
-  const aiSectionMarkdown =
-    aiSection?.markdown ?? (aiScope === "section" ? draft?.content ?? "" : "");
 
   const activePageChildren = React.useMemo(() => {
     if (!activePagePath) return [] as VaultPage[];
@@ -1852,6 +1862,31 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     activePageChildren.length > 0 ||
     Boolean(companionSubtreeRootPath && companionSubtreeRootPath !== draft?.path);
 
+  const aiParentInfo = React.useMemo(() => {
+    if (!draft) return null;
+    return resolveAiScopeParentInfo({
+      activePage: { path: draft.path, title: draft.title, parentId: draft.parentId },
+      pages: allPages,
+      sectionName: draft.sectionName,
+      sectionPath: draft.sectionPath,
+    });
+  }, [allPages, draft]);
+  const hasParentContext = isParentContextScopeAvailable(aiParentInfo);
+  const hasSections = Boolean(draft?.sectionPath);
+  const aiScopeOptions = React.useMemo(
+    () =>
+      paperShellPath ? getAiScopeOptions({ hasSections: false, hasPageChildren: false, hasParentContext: false }) : getAiScopeOptions({
+        hasSections,
+        hasPageChildren: hasPageTreeScope,
+        hasParentContext,
+      }),
+    [hasParentContext, hasSections, hasPageTreeScope, paperShellPath]
+  );
+  const restoredWorkspaceScope = aiScopeOptions.find(({ value }) => value === workspaceScopeSelection)?.value;
+  const workspaceScopeChoiceRequired = workspaceScopeSelection !== undefined && !restoredWorkspaceScope;
+  const aiScope = activeProjectWorkspace ? restoredWorkspaceScope ?? "whole" : vaultAiScope;
+  const aiSectionMarkdown = aiSection?.markdown ?? (aiScope === "section" ? draft?.content ?? "" : "");
+
   const aiPageTreeContext = React.useMemo(() => {
     if (!companionSubtreeRootPage || aiScope !== "page_tree") return "";
     return buildAiPageTreeMarkdown({
@@ -1876,20 +1911,6 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     });
   }, [aiScope, allPages, companionSubtreeRootPage]);
 
-  const aiParentInfo = React.useMemo(() => {
-    if (!draft) return null;
-    return resolveAiScopeParentInfo({
-      activePage: {
-        path: draft.path,
-        title: draft.title,
-        parentId: draft.parentId,
-      },
-      pages: allPages,
-      sectionName: draft.sectionName,
-      sectionPath: draft.sectionPath,
-    });
-  }, [allPages, draft]);
-
   const aiParentContextMarkdown = React.useMemo(() => {
     if (!draft || aiScope !== "parent_context" || !aiParentInfo) return "";
     return buildAiParentContextMarkdown({
@@ -1900,15 +1921,44 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     });
   }, [aiParentInfo, aiScope, draft]);
 
-  const aiScopeOptions = React.useMemo(
-    () =>
-      paperShellPath ? getAiScopeOptions({ hasSections: false, hasPageChildren: false, hasParentContext: false }) : getAiScopeOptions({
-        hasSections: Boolean(draft?.sectionPath),
-        hasPageChildren: hasPageTreeScope,
-        hasParentContext: isParentContextScopeAvailable(aiParentInfo),
-      }),
-    [aiParentInfo, draft?.sectionPath, hasPageTreeScope, paperShellPath]
-  );
+  const resolveDisplayedCompanionThread = React.useCallback((scope: AiScope) =>
+    resolveCompanionThreadAddress({
+      scope,
+      activePath: activeProjectWorkspace ? workspaceCapability ?? "" : paperShellPath ?? draft?.path ?? "",
+      sectionPath: draft?.sectionPath,
+      sectionHeading: scope === "section" ? aiSection?.heading : null,
+      subtreeRootPath: companionSubtreeRootPath,
+    }), [activeProjectWorkspace, workspaceCapability, paperShellPath, draft?.path, draft?.sectionPath, aiSection?.heading, companionSubtreeRootPath]);
+
+  React.useEffect(() => {
+    if (!workspaceCapability || workspaceScopeSelection !== undefined || !vaultUiStateHydrated || isLoadingTree) return;
+    let ignore = false;
+    void workspaceScopeWriteRef.current.then(() => restoreDeepWorkCompanionScope(workspaceCapability, aiScopeOptions.map(({ value }) => ({
+      scope: value,
+      address: resolveDisplayedCompanionThread(value),
+    })))).then((scope) => {
+      if (!ignore) setWorkspaceAiScope((current) => current?.capability === workspaceCapability
+        ? current : { capability: workspaceCapability, scope });
+    }).catch(() => {
+      if (!ignore) toast.error("Could not restore the Deep Work conversation. Reopen Companion to retry.");
+    });
+    return () => { ignore = true; };
+  }, [workspaceCapability, workspaceScopeSelection, vaultUiStateHydrated, isLoadingTree, aiOpen, aiScopeOptions, resolveDisplayedCompanionThread]);
+
+  const persistWorkspaceAiScope = React.useCallback((capability: string, scope: AiScope) => {
+    workspaceScopeWriteRef.current = workspaceScopeWriteRef.current
+      .then(() => saveDeepWorkCompanionScope(capability, scope))
+      .catch(() => { toast.error("Could not remember the selected Deep Work conversation."); });
+  }, []);
+
+  const handleAiScopeChange = React.useCallback((scope: AiScope) => {
+    if (!activeProjectWorkspace) {
+      setVaultAiScope(scope);
+    } else if (workspaceCapability) {
+      setWorkspaceAiScope({ capability: workspaceCapability, scope });
+      persistWorkspaceAiScope(workspaceCapability, scope);
+    }
+  }, [activeProjectWorkspace, workspaceCapability, persistWorkspaceAiScope]);
 
   const aiScopeLabel = getAiScopeLabel({
     scope: aiScope,
@@ -1935,30 +1985,24 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   // SN-202: resolve the durable thread ADDRESS by scope identity so shared scopes
   // collapse every page under the identity onto one conversation rather than one
   // thread per active-page sidecar.
-  const companionThreadAddress = React.useMemo(
-    () =>
-      resolveCompanionThreadAddress({
-        scope: paperShellPath ? "whole" : aiScope,
-        activePath: activeProjectWorkspace
-          ? workspaceSession?.capability ?? ""
-          : paperShellPath ?? draft?.path ?? "",
-        sectionPath: draft?.sectionPath,
-        sectionHeading: aiScope === "section" ? aiSection?.heading : null,
-        subtreeRootPath: companionSubtreeRootPath,
-      }),
-    [aiScope, draft?.path, draft?.sectionPath, aiSection?.heading, companionSubtreeRootPath, activeProjectWorkspace, workspaceSession?.capability, paperShellPath]
-  );
+  const companionThreadAddress = resolveDisplayedCompanionThread(paperShellPath ? "whole" : aiScope);
   // storePath = where the thread physically lives (shared identity); scopeKey =
   // key within that store. Every page under a shared scope resolves to the same
   // storePath, which is what makes the chat shared. Non-'whole'-page effects key
   // on storePath, so navigating within a shared subtree does not reload the thread.
-  const companionStorePath = companionThreadAddress.storePath;
+  const companionStorePath = activeProjectWorkspace && !restoredWorkspaceScope ? "" : companionThreadAddress.storePath;
   const companionScopeKey = companionThreadAddress.scopeKey;
   const companionThreadKey = companionStorePath
     ? `${companionStorePath}::${companionScopeKey}`
     : null;
-  const displayedAiMessages =
-    aiMessagesBindingKeyRef.current === companionThreadKey ? aiMessages : [];
+  const deepWorkTranscriptReady = !activeProjectWorkspace || Boolean(
+    companionThreadKey && aiMessagesBindingKeyRef.current === companionThreadKey &&
+    companionLoadedRef.current?.path === companionStorePath && companionLoadedRef.current.scopeKey === companionScopeKey
+  );
+  const displayedAiMessages = deepWorkTranscriptReady && aiMessagesBindingKeyRef.current === companionThreadKey ? aiMessages : [];
+  const workspaceThreadLookupKey = workspaceCapability && companionThreadKey ? `${workspaceCapability}::${companionThreadKey}` : null;
+  const deepWorkReadyToSend = deepWorkTranscriptReady && (!workspaceThreadLookupKey || checkedWorkspaceThread === workspaceThreadLookupKey);
+  const deepWorkCompanionOpen = Boolean(activeProjectWorkspace && aiOpen);
   // These refs gate asynchronous socket writes. Update them during render so
   // there is no post-paint effect window where a token can target the previous
   // thread after the new page/scope transcript is already displayed.
@@ -2089,6 +2133,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     // time the companion opens on this page+scope (e.g. after closing the panel
     // over a still-running turn), instead of treating it as already-resolved.
     reattachDiscoveryKeyRef.current = null;
+    setCheckedWorkspaceThread(null);
     setAiTurnActive(false);
   }, []);
 
@@ -2147,6 +2192,9 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       // current across any page under its subtree root.
       const stillOnScope = () =>
         companionStorePathRef.current === path && companionScopeKeyRef.current === scopeKey;
+      const workspaceQuery = workspaceCapability
+        ? `&workspace=${encodeURIComponent(workspaceCapability)}&thread_key=${encodeURIComponent(`${path}::${scopeKey}`)}`
+        : "";
 
       // Server-authoritative live-run lookup. Track whether the request actually
       // reached the server: a network blip / mobile radio handoff must NOT be
@@ -2155,13 +2203,15 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       let activeTurns: Array<{ turn_id?: string; last_seq?: number }> = [];
       let historyOk = false;
       try {
-        const response = await fetch("/api/chat/history?all_scopes=1", { cache: "no-store" });
+        const response = await fetch(`/api/chat/history?all_scopes=1${workspaceQuery}`, { cache: "no-store" });
         if (response.ok) {
           historyOk = true;
           const data = (await response.json().catch(() => ({}))) as {
             active_turns?: Array<{ turn_id?: string; last_seq?: number }>;
+            thread_active_turns?: Array<{ turn_id?: string; last_seq?: number }>;
           };
-          activeTurns = Array.isArray(data.active_turns) ? data.active_turns : [];
+          const turns = workspaceCapability ? data.thread_active_turns : data.active_turns;
+          activeTurns = Array.isArray(turns) ? turns : [];
         }
       } catch {
         historyOk = false;
@@ -2171,7 +2221,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         // The owner moved on while the lookup was in flight. Let discovery probe
         // again on return instead of treating this pointer as already handled.
         reattachDiscoveryKeyRef.current = null;
-        return;
+        return false;
       }
 
       if (historyOk && resolveLiveTurnReattachAction(pointer, activeTurns) === "reattach") {
@@ -2219,16 +2269,18 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
           markCompanionThreadWorking(current, { storePath: path, scopeKey, turnId: pointer.turnId })
         );
         socketRef.current?.emit("chat_resume", { turn_id: pointer.turnId, last_seq: -1 });
-        return;
+        return true;
       }
 
       // Not live (or the live-run lookup was unreachable) → positively confirm the
       // terminal state from the durable run record before touching the pointer.
       let finalContent = "";
       let terminalStatus = "";
+      let resumeTurnId: string | undefined;
+      let continuityNotice: string | undefined;
       let sessionsOk = false;
       try {
-        const response = await fetch(`/api/chat/sessions/${encodeURIComponent(pointer.turnId)}?all_scopes=1`, {
+        const response = await fetch(`/api/chat/sessions/${encodeURIComponent(pointer.turnId)}?all_scopes=1${workspaceQuery}`, {
           cache: "no-store",
         });
         if (response.ok) {
@@ -2236,8 +2288,12 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
           const detail = (await response.json()) as {
             session?: { status?: string };
             messages?: Array<{ role?: string; content?: string }>;
+            resume_turn_id?: string;
+            continuity_notice?: string;
           };
           terminalStatus = detail.session?.status ?? "";
+          resumeTurnId = detail.resume_turn_id;
+          continuityNotice = detail.continuity_notice;
           const lastMeaningful = Array.isArray(detail.messages)
             ? [...detail.messages]
                 .reverse()
@@ -2256,10 +2312,11 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       // "running" while history was unreachable — leave the pointer intact so the
       // next panel-open retries instead of orphaning a still-streaming turn.
       const confirmedTerminal =
-        historyOk || (sessionsOk && terminalStatus !== "" && terminalStatus !== "running");
-      if (!confirmedTerminal) {
-        return;
-      }
+        (!workspaceCapability && historyOk) || (sessionsOk && terminalStatus !== "" && terminalStatus !== "running");
+      if (!stillOnScope()) return false;
+      // A shared vault sidecar can contain a pointer from another workspace.
+      // A successful scoped lookup can clear the send gate without clearing it.
+      if (!confirmedTerminal) return historyOk;
 
       let reconciledMessages: AiSidebarMessage[] | null = null;
       if (stillOnScope()) {
@@ -2271,6 +2328,8 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
             ...message,
             content: reconciledContent || message.content,
             isStreaming: false,
+            resumeTurnId,
+            continuityNotice,
             errorMessage: isFailure && !finalContent ? reconciledContent : message.errorMessage ?? null,
           });
           let next: AiSidebarMessage[];
@@ -2328,13 +2387,14 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       // durable first. (aiMessagesRef lags a render behind setAiMessages, so persist
       // the array captured inside the updater rather than the ref.)
       const latest = await fetchCompanionSessions(path).catch(() => null);
-      if (!latest || getCompanionActiveTurn(latest, scopeKey)?.turnId !== pointer.turnId) return;
+      if (!latest || getCompanionActiveTurn(latest, scopeKey)?.turnId !== pointer.turnId) return true;
       if (reconciledMessages) {
         await saveCompanionThread(path, scopeKey, reconciledMessages);
       }
       await clearCompanionActiveTurnPointer(path, scopeKey, pointer.turnId);
+      return true;
     },
-    [clearCompanionActiveTurnPointer, isCompanionThreadViewedNow, saveCompanionThread]
+    [clearCompanionActiveTurnPointer, isCompanionThreadViewedNow, saveCompanionThread, workspaceCapability]
   );
 
   // SN-377: apply one Jupyter cell wake update. A waiting wake pulses its
@@ -2476,7 +2536,8 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
 
   const handleKeepConversationChange = React.useCallback(
     (checked: boolean) => {
-      const durable = activeProjectWorkspace ? true : checked;
+      if (activeProjectWorkspace) return;
+      const durable = checked;
       setKeepConversation(durable);
       keepConversationRef.current = durable;
 
@@ -2493,13 +2554,11 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         }
       }
 
-      if (!activeProjectWorkspace) {
-        void fetch("/api/ui-state", {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ companionPersist: durable }),
-        }).catch(() => undefined);
-      }
+      void fetch("/api/ui-state", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ companionPersist: durable }),
+      }).catch(() => undefined);
     },
     [activeProjectWorkspace, saveCompanionThread]
   );
@@ -2550,7 +2609,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         await saveCompanionThread(pending.path, pending.scopeKey, aiMessages);
       }
       await clearCompanionActiveTurnPointer(pending.path, pending.scopeKey, pending.turnId);
-      if (!keepConversationRef.current) {
+      if (!pending.keep) {
         await clearCompanionScopeOnPage(pending.path, pending.scopeKey);
       }
     })();
@@ -2654,7 +2713,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       activeTurnContextRef.current = null;
       setAiTurnActive(false);
       if (context && turnId && options.persistTranscript) {
-        pendingTerminalTurnPersistRef.current = { ...context, turnId };
+        pendingTerminalTurnPersistRef.current = { ...context, turnId, keep: keepConversationRef.current };
       } else if (context && turnId) {
         void clearCompanionActiveTurnPointer(context.path, context.scopeKey, turnId);
       }
@@ -2788,6 +2847,11 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       }
 
       if (event.type === "tool_call" || event.type === "status") {
+        if (payload.code === "transcript_fallback" && typeof payload.message === "string") {
+          const continuityNotice = payload.message;
+          updateAiMessage(assistantMessageId, (message) => ({ ...message, continuityNotice }));
+          return;
+        }
         const traceEvent = buildAiSidebarTraceEvent(event.type, payload);
         if (!traceEvent) {
           return;
@@ -2835,6 +2899,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         updateAiMessage(assistantMessageId, (message) => ({
           ...message,
           isStreaming: false,
+          resumeTurnId: typeof payload.resume_turn_id === "string" ? payload.resume_turn_id : undefined,
           errorMessage:
             isFailure && !message.content.trim() ? failureNote : message.errorMessage ?? null,
           modelLabel:
@@ -3403,11 +3468,11 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       // Deep Work threads keep provider continuity: the server resumes them by
       // the workspace's stable root identity, so returning to the page must not
       // wipe the conversation the model is still part of.
-      if (!companionStorePath.startsWith("dwc_")) {
+      if (!activeProjectWorkspace && companionStorePath) {
         void resetProviderSession(companionThreadKey);
       }
     }
-  }, [companionStorePath, companionScopeKey, companionThreadKey, detachActiveTurn, resetProviderSession]);
+  }, [activeProjectWorkspace, companionStorePath, companionScopeKey, companionThreadKey, detachActiveTurn, resetProviderSession]);
 
   React.useEffect(() => {
     resetAiComposer();
@@ -3437,12 +3502,17 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     }
 
     const generation = ++companionLoadGenRef.current;
+    let ignore = false;
     void (async () => {
       const sidecar =
         companionSidecarRef.current && companionPageRef.current === path
           ? companionSidecarRef.current
-          : await fetchCompanionSessions(path).catch(() => createEmptyCompanionSidecar());
-      if (generation !== companionLoadGenRef.current) {
+          : await fetchCompanionSessions(path).catch(() => activeProjectWorkspace ? null : createEmptyCompanionSidecar());
+      if (ignore || generation !== companionLoadGenRef.current) {
+        return;
+      }
+      if (!sidecar) {
+        toast.error("Could not load this Companion transcript. Reopen Companion to retry.");
         return;
       }
       companionSidecarRef.current = sidecar;
@@ -3460,6 +3530,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         : storedMessages;
       aiMessagesRef.current = restoredMessages;
       aiMessagesBindingKeyRef.current = `${path}::${scopeKey}`;
+      companionLoadedRef.current = { path, scopeKey };
       setAiMessages(restoredMessages);
       companionResumeIdRef.current = session?.resumeId ?? null;
       const providerPreferences = readCompanionProviderPreferences(session);
@@ -3472,9 +3543,9 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
           setAiActiveEffort(providerPreferences.effort);
         }
       }
-      companionLoadedRef.current = { path, scopeKey };
     })();
-  }, [vaultUiStateHydrated, keepConversation, companionStorePath, companionScopeKey, saveCompanionThread]);
+    return () => { ignore = true; };
+  }, [vaultUiStateHydrated, keepConversation, companionStorePath, companionScopeKey, activeProjectWorkspace, deepWorkCompanionOpen, saveCompanionThread]);
 
   // SN-80 — Unchecked: dispose the in-memory transcript on page change; clear persisted
   // data only for the page+scope being left (navigation) or the active page (uncheck).
@@ -3488,6 +3559,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       prevCompanionDisposeRef.current = {
         path: companionStorePath || null,
         scopeKey: companionScopeKey,
+        deepWork: Boolean(activeProjectWorkspace),
       };
       return;
     }
@@ -3501,7 +3573,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     const previousScopeKey = previous.scopeKey;
     const navigatedAway =
       previousPath !== null && path !== null && previousPath !== path;
-    const turnedOffKeep = prevKeepConversationRef.current && !keepConversation;
+    const turnedOffKeep = prevKeepConversationRef.current && !previous.deepWork;
 
     const volatileSession =
       path && typeof window !== "undefined"
@@ -3540,7 +3612,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     restoredVolatileCompanionRef.current = currentKey;
 
     if (navigatedAway && previousPath) {
-      void clearCompanionScopeOnPage(previousPath, previousScopeKey);
+      if (!previous.deepWork) void clearCompanionScopeOnPage(previousPath, previousScopeKey);
       clearVolatileCompanionSession();
     } else if (turnedOffKeep && path) {
       void clearCompanionScopeOnPage(path, companionScopeKey);
@@ -3554,6 +3626,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   }, [
     vaultUiStateHydrated,
     keepConversation,
+    activeProjectWorkspace,
     companionStorePath,
     companionScopeKey,
     clearCompanionScopeOnPage,
@@ -3605,7 +3678,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   // ready badge without reopening. Terminal reconcile uses aiOpenRef to decide
   // ready vs. silent recovery; opening still clears ready (viewed = acknowledged).
   React.useEffect(() => {
-    if (!vaultUiStateHydrated) {
+    if (!vaultUiStateHydrated || !deepWorkTranscriptReady) {
       return;
     }
     const path = companionStorePath || null;
@@ -3616,7 +3689,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     // Cold-start scope selection defaults can differ from the turn's origin.
     // Probe every store identity reachable from this page (page, section, and
     // subtree root), then switch to the originating scope before reattaching.
-    const candidateStores = [
+    const candidateStores = workspaceCapability ? [{ path, preferredScopeKey: scopeKey }] : [
       { path, preferredScopeKey: scopeKey },
       draft?.path ? { path: draft.path, preferredScopeKey: "whole" } : null,
       draft?.sectionPath ? { path: draft.sectionPath, preferredScopeKey: "section" } : null,
@@ -3631,7 +3704,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       (candidate, index, all) =>
         all.findIndex((entry) => entry.path === candidate.path) === index
     );
-    const discoveryKey = uniqueCandidateStores
+    const discoveryKey = workspaceThreadLookupKey ?? uniqueCandidateStores
       .map((candidate) => candidate.path)
       .sort()
       .join("::");
@@ -3642,6 +3715,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
 
     let cancelled = false;
     let settled = false;
+    let checked = false;
     void (async () => {
      try {
       let found:
@@ -3653,13 +3727,18 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
           }
         | null = null;
       let pathSidecar: CompanionSidecar | null = null;
+      const findPointer = (sidecar: CompanionSidecar, preferredScopeKey: string) => {
+        if (!workspaceCapability) return findCompanionActiveTurn(sidecar, preferredScopeKey);
+        const pointer = getCompanionActiveTurn(sidecar, preferredScopeKey);
+        return pointer ? { scopeKey: preferredScopeKey, pointer } : null;
+      };
       if (companionSidecarRef.current && companionPageRef.current === path) {
-        const active = findCompanionActiveTurn(companionSidecarRef.current, scopeKey);
+        const active = findPointer(companionSidecarRef.current, scopeKey);
         if (active) {
           found = { path, ...active, sidecar: companionSidecarRef.current };
         }
       }
-      if (!found && typeof window !== "undefined") {
+      if (!found && !workspaceCapability && typeof window !== "undefined") {
         const volatile = readVolatileCompanionSession(window.sessionStorage);
         if (volatile?.activeTurn && uniqueCandidateStores.some((candidate) => candidate.path === volatile.pagePath)) {
           found = {
@@ -3678,7 +3757,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         }
         if (candidate.path === path) pathSidecar = sidecar;
         if (sidecar) {
-          const active = findCompanionActiveTurn(sidecar, candidate.preferredScopeKey);
+          const active = findPointer(sidecar, candidate.preferredScopeKey);
           if (active) {
             found = { path: candidate.path, ...active, sidecar };
           }
@@ -3688,12 +3767,12 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       // workspace reopens, so the durable pointer can be missing (or filed under
       // the old capability) while the server still runs the turn. Ask the server
       // for live turns on this thread's stable identity and reattach to them.
-      if (!found && !cancelled && path.startsWith("dwc_")) {
+      if (!found && !cancelled && workspaceCapability) {
         const threadKey = `${path}::${scopeKey}`;
         let liveTurns: CompanionThreadLiveTurn[] = [];
         try {
           const response = await fetch(
-            `/api/chat/history?all_scopes=1&thread_key=${encodeURIComponent(threadKey)}`,
+            `/api/chat/history?all_scopes=1&thread_key=${encodeURIComponent(threadKey)}&workspace=${encodeURIComponent(workspaceCapability)}`,
             { cache: "no-store" }
           );
           if (response.ok) {
@@ -3701,6 +3780,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
               thread_active_turns?: CompanionThreadLiveTurn[];
             };
             liveTurns = Array.isArray(data.thread_active_turns) ? data.thread_active_turns : [];
+            checked = true;
           }
         } catch {
           liveTurns = [];
@@ -3744,15 +3824,23 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         companionSidecarRef.current = found.sidecar;
         companionPageRef.current = found.path;
         reattachDiscoveryKeyRef.current = null;
-        setAiScope(targetScope);
+        if (!workspaceCapability) setVaultAiScope(targetScope);
         return;
       }
       if (activeTurnIdRef.current === found.pointer.turnId) {
+        checked = true;
         return;
       }
-      await reattachOrReconcileTurn(found.path, found.scopeKey, found.pointer);
+      checked = await reattachOrReconcileTurn(found.path, found.scopeKey, found.pointer);
      } finally {
       settled = true;
+      if (!cancelled && workspaceThreadLookupKey) {
+        if (checked) setCheckedWorkspaceThread(workspaceThreadLookupKey);
+        else {
+          reattachDiscoveryKeyRef.current = null;
+          toast.error("Could not check this Companion conversation for a running reply. Reopen Companion to retry.");
+        }
+      }
      }
     })();
 
@@ -3768,6 +3856,9 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   }, [
     vaultUiStateHydrated,
     aiOpen,
+    workspaceCapability,
+    workspaceThreadLookupKey,
+    deepWorkTranscriptReady,
     companionStorePath,
     companionScopeKey,
     companionSubtreeRootPath,
@@ -3852,7 +3943,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   ]);
 
   React.useEffect(() => {
-    setAiScope((current) =>
+    setVaultAiScope((current) =>
       normalizeAiScopeForAvailability(current, {
         hasSections: Boolean(draft?.sectionPath),
         hasPageChildren: hasPageTreeScope,
@@ -4637,7 +4728,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         const state = payload.state ?? null;
         const persistCompanion = Boolean(activeProjectWorkspace) || state?.companionPersist === true;
         keepConversationRef.current = persistCompanion;
-        setKeepConversation(persistCompanion);
+        setKeepConversation(state?.companionPersist === true);
         const currentTree = treeRef.current;
         if (state && currentTree.length > 0) {
           const notebookPaths = new Set(currentTree.map((notebook) => notebook.path));
@@ -6545,7 +6636,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
 
     if (
       !draft ||
-      (activeProjectWorkspace && !workspaceSession?.capability) ||
+      !deepWorkReadyToSend ||
       busyOnSubmitThread
     ) {
       options.relayObserver?.onError(busyOnSubmitThread
@@ -6566,6 +6657,10 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         ? aiMessagesRef.current
         : [];
 
+    const resumeTurnId = workspaceCapability
+      ? submitMessages.filter((message) => message.id !== retryIdentity?.userMessageId && message.id !== retryIdentity?.assistantMessageId).at(-1)?.resumeTurnId
+      : undefined;
+    if (workspaceCapability) persistWorkspaceAiScope(workspaceCapability, aiScope);
     const userMessageId = retryIdentity?.userMessageId ?? `user-${Date.now()}`;
     const assistantMessageId = retryIdentity?.assistantMessageId ?? `assistant-${Date.now()}`;
     let pageContext = paperShellPath ? "" : buildAiPageContext({
@@ -6744,6 +6839,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         buildAiTurnRequest({
           turnId,
           threadKey: submitThreadKey,
+          resumeTurnId,
           message: prompt,
           history,
           pageContext,
@@ -6839,7 +6935,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         revokeComposerAttachmentUrls(attachments);
       }
     }
-  }, [aiActiveModel, aiActiveProviderId, aiAssistantLabel, aiPageTreeContext, aiParentContextMarkdown, aiScope, aiScopeLabel, aiSectionMarkdown, clearCompanionActiveTurnPointer, draft, pdfReader, pdfReaderOpen, paperShellPath, persistCompanionActiveTurn, activeProjectWorkspace, reattachOrReconcileTurn, setAiFailedSend, updateAiMessage, vaultRoot, workspaceSession]);
+  }, [aiActiveModel, aiActiveProviderId, aiAssistantLabel, aiPageTreeContext, aiParentContextMarkdown, aiScope, aiScopeLabel, aiSectionMarkdown, clearCompanionActiveTurnPointer, draft, pdfReader, pdfReaderOpen, paperShellPath, persistCompanionActiveTurn, activeProjectWorkspace, reattachOrReconcileTurn, setAiFailedSend, updateAiMessage, vaultRoot, workspaceSession, workspaceCapability, persistWorkspaceAiScope, deepWorkReadyToSend]);
 
   const handleInlineAiAsk = React.useCallback((request: InlineAiRelayRequest, observer: InlineAiRelayObserver) => {
     const provider = inlineAiTurnProvider(request.speed,
@@ -7657,9 +7753,9 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   const companionProps = {
     pageTitle: paperShellTitle ?? draft?.title ?? "No note selected",
     contextPdfName: paperShellPath ? pdfReader?.fileName : undefined,
-    scopeLabel: aiScopeLabel,
+    scopeLabel: activeProjectWorkspace && !restoredWorkspaceScope ? "Choose conversation" : aiScopeLabel,
     tokenLabel: aiTokenLabel,
-    activeScope: aiScope,
+    activeScope: activeProjectWorkspace ? restoredWorkspaceScope ?? null : aiScope,
     scopeOptions: aiScopeOptions,
     keepConversation,
     onKeepConversationChange: handleKeepConversationChange,
@@ -7677,7 +7773,12 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     composerInjectKey: aiComposerInjectKey,
     initialComposerDraft: aiComposerSnapshotRef.current.draft,
     initialComposerAttachments: aiComposerSnapshotRef.current.attachments,
-    disabled: !draft || Boolean(activeProjectWorkspace && !workspaceSession?.capability),
+    disabled: !draft || !deepWorkReadyToSend,
+    conversationStatus: activeProjectWorkspace && !deepWorkReadyToSend
+      ? workspaceScopeChoiceRequired
+        ? "Choose a Companion conversation to continue."
+        : "Loading the Companion conversation…"
+      : undefined,
     isTurnActive: displayedTurnActive,
     providers: aiProviders,
     activeProviderId: aiActiveProviderId,
@@ -7702,7 +7803,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     onRetryFailedSend: handleAiRetryFailedSend,
     onEditFailedSend: handleAiEditFailedSend,
     onCancel: handleAiCancel,
-    onScopeChange: setAiScope,
+    onScopeChange: handleAiScopeChange,
     onComposerSnapshot: handleAiComposerSnapshot,
   } as const;
   const companionOverReader = Boolean(pdfReaderOpen);

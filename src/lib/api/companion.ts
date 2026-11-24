@@ -2,7 +2,11 @@ import { ApiError } from "./pages";
 import { canUseKeepaliveBody, vaultWriteFetch } from "@/lib/connection-status";
 import {
   normalizeCompanionSidecar,
+  getCompanionScopeSession,
+  isAiScope,
+  type AiScope,
   type CompanionSidecar,
+  type CompanionThreadAddress,
 } from "@/lib/ai-sidebar";
 
 async function readJson<T>(response: Response) {
@@ -18,15 +22,48 @@ async function readJson<T>(response: Response) {
 }
 
 /** Loads the thread map for a page sidecar or shared notebook-section store. */
-export async function fetchCompanionSessions(path: string): Promise<CompanionSidecar> {
+export async function fetchCompanionSessions(path: string): Promise<CompanionSidecar & { activeScope?: AiScope }> {
   const endpoint = path.startsWith("dwc_")
     ? `/api/workspace/companion?workspace=${encodeURIComponent(path)}`
     : `/api/companion?path=${encodeURIComponent(path)}`;
   const response = await fetch(endpoint, {
     cache: "no-store",
   });
-  const data = await readJson<{ scopes?: Record<string, unknown> }>(response);
-  return normalizeCompanionSidecar({ scopes: data.scopes ?? {} });
+  const data = await readJson<{ scopes?: Record<string, unknown>; activeScope?: unknown }>(response);
+  return {
+    ...normalizeCompanionSidecar({ scopes: data.scopes ?? {} }),
+    ...(path.startsWith("dwc_") && isAiScope(data.activeScope) ? { activeScope: data.activeScope } : {}),
+  };
+}
+
+export async function restoreDeepWorkCompanionScope(
+  workspace: string,
+  threads: Array<{ scope: AiScope; address: CompanionThreadAddress }>
+): Promise<AiScope | null> {
+  const sidecar = await fetchCompanionSessions(workspace);
+  if (sidecar.activeScope) return sidecar.activeScope;
+
+  // Pre-SN-428 workspaces have no selector record. Page-bound workspaces may
+  // already have Page tree or section transcripts in their shared vault stores.
+  const stores = new Map<string, CompanionSidecar>([[workspace, sidecar]]);
+  const otherPaths = [...new Set(threads.map(({ address }) => address.storePath))].filter((path) => path !== workspace);
+  await Promise.all(otherPaths.map(async (path) => stores.set(path, await fetchCompanionSessions(path))));
+  const populatedThreads = threads.filter(({ address }) => {
+    const session = getCompanionScopeSession(stores.get(address.storePath), address.scopeKey);
+    return session?.activeTurn || session?.messages.some(({ content }) => content.trim().length > 0);
+  });
+  // Timestamps record activity, which can include a turn sent after a wrong reopen.
+  return populatedThreads.length > 1 ? null : populatedThreads[0]?.scope ?? "whole";
+}
+
+export async function saveDeepWorkCompanionScope(workspace: string, activeScope: AiScope): Promise<void> {
+  const response = await vaultWriteFetch("/api/workspace/companion", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ workspace, activeScope }),
+    keepalive: true,
+  });
+  await readJson<{ ok: boolean }>(response);
 }
 
 /** Persists the full scope thread map for a page or shared section store. */
