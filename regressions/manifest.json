@@ -1993,9 +1993,9 @@
     {
       "id": "unit-sn-322-parallel-companion-turns",
       "name": "SN-322 parallel companion turns",
-      "description": "Jest: cross-thread keep-alive, same-thread supersede, legacy CLI-chat fallback, durable thread request identity, and displayed-thread busy state.",
+      "description": "Jest: cross-thread keep-alive, same-thread supersede, legacy CLI-chat fallback, durable thread request identity, displayed-thread busy state, and Deep Work conversation restoration.",
       "appType": "node",
-      "command": "npm test -- tests/companion-parallel-turns.test.ts tests/ai-sidebar.test.ts tests/ai-sidebar-ui.test.ts tests/sn-287-companion-composer.test.tsx",
+      "command": "npm test -- tests/companion-parallel-turns.test.ts tests/ai-sidebar.test.ts tests/ai-sidebar-ui.test.ts tests/sn-287-companion-composer.test.tsx tests/deep-work-companion-continuity.test.ts tests/companion-live-turn-recovery.test.ts",
       "timeoutMs": 120000,
       "enabled": true,
       "tags": [
@@ -2025,9 +2025,15 @@
         },
         {
           "path": "tests/sn-287-companion-composer.test.tsx"
+        },
+        {
+          "path": "tests/deep-work-companion-continuity.test.ts"
+        },
+        {
+          "path": "tests/companion-live-turn-recovery.test.ts"
         }
       ],
-      "intent": "Protects independent live companion threads across pages and tabs while preserving one live turn per shared thread.",
+      "intent": "Protects independent live Companion threads and keeps a reopened Deep Work transcript aligned with its own provider session.",
       "whenToRun": "Pre-merge when changing CLI-chat supersede, companion thread addressing, reattach, or the shell busy gate.",
       "failureMeaning": "A send may cancel another page, fail to supersede its own thread, or keep the wrong composer busy."
     },

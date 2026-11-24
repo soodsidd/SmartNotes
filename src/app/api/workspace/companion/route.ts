@@ -4,6 +4,7 @@ import {
   deleteWorkspaceCompanion,
   readWorkspaceCompanion,
   writeWorkspaceCompanion,
+  writeWorkspaceCompanionScope,
 } from "@/server/jupyter/workspace-state";
 import {
   workspaceRequestFromValue,
@@ -33,6 +34,17 @@ export async function PUT(request: Request) {
       scopes?: unknown;
     };
     await writeWorkspaceCompanion(workspaceRequestFromValue(body.workspace), body.scopes ?? {});
+    return NextResponse.json({ ok: true });
+  } catch (error) {
+    const response = toErrorResponse(error);
+    return NextResponse.json(response.body, { status: response.status });
+  }
+}
+
+export async function PATCH(request: Request) {
+  try {
+    const body = (await request.json().catch(() => ({}))) as { workspace?: unknown; activeScope?: unknown };
+    await writeWorkspaceCompanionScope(workspaceRequestFromValue(body.workspace), body.activeScope);
     return NextResponse.json({ ok: true });
   } catch (error) {
     const response = toErrorResponse(error);

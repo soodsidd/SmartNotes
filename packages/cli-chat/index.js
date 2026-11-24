@@ -873,10 +873,11 @@ function createChatModule(httpServer, io, userConfig = {}) {
     try { fs.writeFileSync(sessionsPath, JSON.stringify(sessionState), 'utf8'); } catch {}
   }
   function getProviderSession(provider, scopeKey = buildScopeKey(appId, '')) {
-    return sessionState?.[provider]?.[scopeKey] || '';
+    const session = sessionState?.[provider]?.[scopeKey];
+    return typeof session === 'string' ? session : '';
   }
-  function getSessionScopeKey(scopeKey, threadKey = '') {
-    return threadKey ? JSON.stringify(['thread', threadKey]) : scopeKey;
+  function getSessionScopeKey(scopeKey, threadKey = '', deepWork = false) {
+    return threadKey ? JSON.stringify([deepWork ? 'deep-work-thread' : 'thread', threadKey]) : scopeKey;
   }
 
   // Deep Work capabilities (dwc_...) are reissued whenever the owner reopens a
@@ -886,7 +887,8 @@ function createChatModule(httpServer, io, userConfig = {}) {
   // record keeps the capability thread key that Deep Work tools authorize by.
   function stableThreadKey(threadKey, deepWorkScopeKey = '') {
     const key = String(threadKey || '');
-    if (!deepWorkScopeKey || !key.startsWith('dwc_')) return key;
+    if (!deepWorkScopeKey || !key) return key || deepWorkScopeKey;
+    if (!key.startsWith('dwc_')) return `${deepWorkScopeKey}::${key}`;
     const split = key.indexOf('::');
     return split < 0 ? deepWorkScopeKey : `${deepWorkScopeKey}${key.slice(split)}`;
   }
@@ -898,6 +900,23 @@ function createChatModule(httpServer, io, userConfig = {}) {
     const scopeKey = cfg.resolveDeepWorkScopeKey(split < 0 ? key : key.slice(0, split));
     return scopeKey ? stableThreadKey(key, scopeKey) : key;
   }
+  function workspaceThreadLookup(url) {
+    const threadKey = String(url.searchParams.get('thread_key') || '').trim();
+    const capability = url.searchParams.get('workspace');
+    if (capability === null) return { sessionThreadKey: resolveStableThreadKey(threadKey) };
+    const scopeKey = cfg.resolveDeepWorkScopeKey?.(capability);
+    if (!scopeKey || !threadKey || (threadKey.startsWith('dwc_') && !threadKey.startsWith(`${capability}::`))) {
+      return null;
+    }
+    return { sessionThreadKey: stableThreadKey(threadKey, scopeKey), scopeKey, threadKey };
+  }
+
+  function matchesWorkspaceThread(record, { sessionThreadKey, scopeKey, threadKey }) {
+    if (scopeKey && record.scope_key !== scopeKey) return false;
+    // Older Deep Work jobs with shared vault-store addresses kept the raw key.
+    return record.session_thread_key === sessionThreadKey ||
+      Boolean(scopeKey && record.session_thread_key === threadKey);
+  }
   function clearProviderSession(provider, scopeKey = buildScopeKey(appId, '')) {
     if (sessionState[provider]) delete sessionState[provider][scopeKey];
     saveSessions();
@@ -906,6 +925,11 @@ function createChatModule(httpServer, io, userConfig = {}) {
     if (!sessionState[provider]) sessionState[provider] = {};
     sessionState[provider][scopeKey] = sessionId;
     saveSessions();
+  }
+  function rememberProviderSession(chatId, provider, sessionId) {
+    const job = ensureJob(chatId);
+    if (job.deepWork) job.providerSessionId = sessionId;
+    else setProviderSession(provider, sessionId, job.sessionScopeKey || job.scopeKey || buildScopeKey(appId, job.projectId || ''));
   }
   function clearProviderSessions(scopeKey = buildScopeKey(appId, '')) {
     for (const provider of Object.keys(sessionState)) {
@@ -1323,6 +1347,7 @@ function createChatModule(httpServer, io, userConfig = {}) {
         status: record.status,
         provider: record.provider || '',
         project_id: record.project_id || '',
+        scope_key: record.scope_key,
         thread_key: record.thread_key || '',
         session_thread_key: record.session_thread_key || record.thread_key || '',
         created_at: record.created_at,
@@ -1353,7 +1378,7 @@ function createChatModule(httpServer, io, userConfig = {}) {
         assistantText += String(payload.text || '');
       } else if (entry?.type === 'error') {
         lastSystemMessage = String(payload.message || '').trim() || lastSystemMessage;
-      } else if (entry?.type === 'status' && payload.code !== 'stderr') {
+      } else if (entry?.type === 'status' && payload.code !== 'stderr' && payload.code !== 'transcript_fallback') {
         const message = String(payload.message || '').trim();
         if (message) lastSystemMessage = message;
       }
@@ -1402,9 +1427,10 @@ function createChatModule(httpServer, io, userConfig = {}) {
       .map(buildSessionSummary);
   }
 
-  function loadSessionDetail(chatId, scopeKey = getActiveScopeSettings().scopeKey, includeAllScopes = false) {
+  function loadSessionDetail(chatId, scopeKey = getActiveScopeSettings().scopeKey, includeAllScopes = false, lookup = null) {
     const record = loadPersistedJobRecord(chatId);
     if (!record) return null;
+    if (lookup && !matchesWorkspaceThread(record, lookup)) return null;
     if (
       !includeAllScopes &&
       String(record.scope_key || buildScopeKey(appId, record.project_id)) !== String(scopeKey || '')
@@ -1412,6 +1438,16 @@ function createChatModule(httpServer, io, userConfig = {}) {
     return {
       session: buildSessionSummary(record),
       messages: buildSessionMessages(record),
+      ...deepWorkContinuityFromEvents(record.events),
+    };
+  }
+
+  function deepWorkContinuityFromEvents(events) {
+    const binding = events.findLast(entry => entry.type === 'done')?.payload?.resume_turn_id;
+    const notice = events.findLast(entry => entry.payload?.code === 'transcript_fallback')?.payload?.message;
+    return {
+      ...(binding ? { resume_turn_id: binding } : {}),
+      ...(notice ? { continuity_notice: notice } : {}),
     };
   }
 
@@ -1600,6 +1636,10 @@ function createChatModule(httpServer, io, userConfig = {}) {
     if (typeof job.clearIdleTimers === 'function') job.clearIdleTimers();
     job.doneEmitted = true;
     job.status = status || job.status || 'completed';
+    if (job.deepWork && job.status === 'completed' && !job.errorEmitted && job.providerSessionId) {
+      setProviderSession(job.provider, { id: job.providerSessionId, turnId: chatId }, job.sessionScopeKey);
+      extra = { ...extra, resume_turn_id: chatId };
+    }
     if (job.commandTracker) for (const command of job.commandTracker.drain()) emitTurnEvent(chatId, 'command', command);
     emitTurnEvent(chatId, 'done', { status: status || 'completed', ...extra });
   }
@@ -1666,6 +1706,17 @@ function createChatModule(httpServer, io, userConfig = {}) {
     return /codex_core::session/i.test(text) && /thread .* not found/i.test(text);
   }
 
+  function markRejectedResume(chatId, message) {
+    const job = ensureJob(chatId);
+    // Retry only an explicit rejection before the provider starts a session or
+    // produces output. Re-running a turn that may have used tools is unsafe.
+    if (!job.deepWork || !job.resumingProviderSession || job.providerSessionId || job.providerStarted || hasVisibleTurnOutput(job)) return false;
+    if (!isLikelyMissingCodexThread(message) &&
+        !/\b(?:no rollout found for thread|(?:session|thread|conversation)(?: with)?(?: id)?[^\r\n]{0,120} (?:not found|does not exist))\b/i.test(message)) return false;
+    job.resumeRejected = true;
+    return true;
+  }
+
   function createErrorPayload(provider, message, extra = {}) {
     const payload = { provider, ...extra };
     if (!payload.kind && isLikelyAuthFailure(provider, message, extra.error_type || '')) {
@@ -1683,6 +1734,8 @@ function createChatModule(httpServer, io, userConfig = {}) {
     const message = String(line || '').trim();
     if (!message) return;
     const job = ensureJob(chatId);
+
+    if (markRejectedResume(chatId, message) || (job.resumeRejected && !job.providerSessionId && !job.providerStarted)) return;
 
     const missingCodexThread = provider === 'codex' && isLikelyMissingCodexThread(message);
     if (missingCodexThread) {
@@ -1786,12 +1839,17 @@ function createChatModule(httpServer, io, userConfig = {}) {
     return true;
   }
 
-  function cancelRunningTurnsInScope(scopeKey, threadKey = '', message = 'Cancelled because a newer request started in this chat.') {
+  function cancelRunningTurnsInScope(scopeKey, threadKey, sessionThreadKey, deepWork) {
     const cancelled = [];
     for (const record of listPersistedJobRecords()) {
-      if (record.status !== 'running' || String(record.thread_key || '') !== threadKey) continue;
-      if (!threadKey && String(record.scope_key || buildScopeKey(appId, record.project_id)) !== scopeKey) continue;
-      if (cancelJob(record.turn_id, message)) cancelled.push(record.turn_id);
+      if (record.status !== 'running') continue;
+      if (deepWork) {
+        if (!matchesWorkspaceThread(record, { sessionThreadKey, scopeKey, threadKey })) continue;
+      } else {
+        if (record.scope_key?.startsWith('deep-work:') || String(record.thread_key || '') !== threadKey) continue;
+        if (!threadKey && String(record.scope_key || buildScopeKey(appId, record.project_id)) !== scopeKey) continue;
+      }
+      if (cancelJob(record.turn_id, 'Cancelled because a newer request started in this chat.')) cancelled.push(record.turn_id);
     }
     return cancelled;
   }
@@ -1905,10 +1963,24 @@ function createChatModule(httpServer, io, userConfig = {}) {
     const computerAccess = runOptions.computerAccess === true;
     // SN-356: per-turn overlay; the module-level sandboxCfg is never mutated.
     const turnSandboxCfg = applyComputerAccess(sandboxCfg, computerAccess);
-    const sessionScopeKey = computerAccessSessionKey(
-      getSessionScopeKey(runOptions.scopeKey || buildScopeKey(appId, ''), runOptions.sessionThreadKey ?? runOptions.threadKey),
-      computerAccess
-    );
+    const sessionScopeKey = job.sessionScopeKey;
+    let existingSession = getProviderSession(provider, sessionScopeKey);
+    if (job.deepWork) {
+      const binding = sessionState[provider]?.[sessionScopeKey];
+      existingSession = runOptions.resumeTurnId && binding?.turnId === runOptions.resumeTurnId && typeof binding.id === 'string'
+        ? binding.id : '';
+      // A provider may have advanced its transcript before a turn fails or is
+      // cancelled. Only a subsequent successful completion can rebind it.
+      if (binding) clearProviderSession(provider, sessionScopeKey);
+      if (!existingSession && runOptions.transcriptPrompt) {
+        prompt = runOptions.transcriptPrompt;
+        emitStatus(chatId, 'Continuing from the saved transcript because the previous provider session was unavailable.', {
+          provider, code: 'transcript_fallback',
+        });
+      }
+      job.resumingProviderSession = existingSession;
+      job.resumeRejected = false;
+    }
     let tracedCommand = '';
 
     job.provider = provider;
@@ -1978,7 +2050,6 @@ function createChatModule(httpServer, io, userConfig = {}) {
     } else if (provider === 'ghcopilot') {
       cmd = 'gh';
       tracedCommand = 'gh copilot --';
-      const existingSession = getProviderSession('ghcopilot', sessionScopeKey);
       let fullPrompt;
       if (existingSession) {
         // Resuming — session already has role context, just send the message
@@ -2016,7 +2087,6 @@ function createChatModule(httpServer, io, userConfig = {}) {
       cmd = spec.cmd;
       tracedCommand = spec.displayCommand || spec.cmd;
       spawnOpts.shell = spec.shell;
-      const existingSession = getProviderSession('codex', sessionScopeKey);
       const argsPrefix = [...spec.baseArgs, 'exec'];
       if (existingSession) argsPrefix.push('resume', existingSession);
       args = [
@@ -2072,7 +2142,6 @@ function createChatModule(httpServer, io, userConfig = {}) {
           return;
         }
       }
-      const existingSession = getProviderSession('cursor', sessionScopeKey);
       // cursor-agent: --print enables headless/script mode; stream-json + stream-partial-output
       // streams text deltas as they arrive.  The prompt is delivered via stdin.
       args = [
@@ -2250,6 +2319,11 @@ function createChatModule(httpServer, io, userConfig = {}) {
         parseLine(lineBuffer, provider, chatId, streamed, s => { streamed = s; }, verboseEnabled, setSawTerminal);
         lineBuffer = '';
       }
+      if (job.resumeRejected && !job.providerSessionId && !job.providerStarted && !job.errorEmitted && !hasVisibleTurnOutput(job)) {
+        // Same durable turn, same tools and access, and a single fresh launch.
+        runChat(chatId, prompt, systemPrompt, provider, model, { ...runOptions, resumeTurnId: '' });
+        return;
+      }
 
       // Claude in stream-json mode always emits a terminal `result` event
       // before exiting after streaming any output. If we received tokens but
@@ -2260,7 +2334,7 @@ function createChatModule(httpServer, io, userConfig = {}) {
       // `done` with status:completed.
       const protocolIncomplete = code === 0 && streamed && !sawTerminal && provider === 'claude';
 
-      if (code === 0 && !protocolIncomplete) {
+      if (code === 0 && !protocolIncomplete && !(job.deepWork && job.errorEmitted)) {
         job.status = 'completed';
       } else {
         job.status = 'failed';
@@ -2334,6 +2408,7 @@ function createChatModule(httpServer, io, userConfig = {}) {
     } else if (provider === 'ghcopilot') {
       try {
         const event = JSON.parse(line);
+        if (/^tool[._]/.test(event.type || '')) ensureJob(chatId).providerStarted = true;
         if (event.type === 'assistant.message_delta') {
           const delta = (event.data || {}).deltaContent || '';
           if (delta) { setStreamed(true); emitToken(chatId, delta); }
@@ -2345,12 +2420,14 @@ function createChatModule(httpServer, io, userConfig = {}) {
           if (thought) emitThinking(chatId, thought, { provider });
         } else if (event.type === 'session.error') {
           const d = event.data || {};
+          if (markRejectedResume(chatId, d.message)) return;
           const kind = d.errorType ? `[${d.errorType}] ` : '';
           emitProviderError(chatId, provider, `${kind}${d.message || 'GH Copilot session error'}`, { error_type: d.errorType || '' });
         } else if (event.type === 'result') {
           markTerminal();
           const job = ensureJob(chatId);
-          if (event.sessionId) setProviderSession('ghcopilot', event.sessionId, job.sessionScopeKey || job.scopeKey || buildScopeKey(appId, job.projectId || ''));
+          if (job.resumeRejected && !job.providerStarted && !hasVisibleTurnOutput(job)) return;
+          if (event.sessionId) rememberProviderSession(chatId, provider, event.sessionId);
           const exitCode = typeof event.exitCode === 'number' ? event.exitCode : 0;
           if (exitCode === 0) {
             job.status = 'completed';
@@ -2373,9 +2450,9 @@ function createChatModule(httpServer, io, userConfig = {}) {
         const event = JSON.parse(line);
         emitCommandEvents(chatId, provider, event);
         if (event.type === 'thread.started' && event.thread_id) {
-          const job = ensureJob(chatId);
-          setProviderSession('codex', event.thread_id, job.sessionScopeKey || job.scopeKey || buildScopeKey(appId, job.projectId || ''));
+          rememberProviderSession(chatId, provider, event.thread_id);
         } else if (event.type === 'item.started') {
+          ensureJob(chatId).providerStarted = true;
           const item = event.item || {};
           if (verboseEnabled && item.type === 'command_execution' && item.command) {
             emitToolCall(chatId, item.type, item.command, {
@@ -2417,6 +2494,7 @@ function createChatModule(httpServer, io, userConfig = {}) {
           }
         } else if (event.type === 'turn.failed') {
           const err = event.error?.message || event.message || 'Codex run failed';
+          if (markRejectedResume(chatId, err)) return;
           if (isLikelyMissingCodexThread(err)) {
             const job = ensureJob(chatId);
             clearProviderSession('codex', job.sessionScopeKey || job.scopeKey || buildScopeKey(appId, job.projectId || ''));
@@ -2472,6 +2550,7 @@ function createChatModule(httpServer, io, userConfig = {}) {
         }
 
         if (etype === 'tool_call') {
+          ensureJob(chatId).providerStarted = true;
           if (verboseEnabled) {
             const toolObj = event.tool_call && typeof event.tool_call === 'object' ? event.tool_call : {};
             const toolName = Object.keys(toolObj)[0] || 'tool';
@@ -2484,8 +2563,9 @@ function createChatModule(httpServer, io, userConfig = {}) {
         if (etype === 'result') {
           markTerminal();
           const job = ensureJob(chatId);
+          if ((event.is_error === true || subtype === 'error') && markRejectedResume(chatId, event.result)) return;
           const sid = typeof event.session_id === 'string' ? event.session_id.trim() : '';
-          if (sid) setProviderSession('cursor', sid, job.sessionScopeKey || job.scopeKey || buildScopeKey(appId, job.projectId || ''));
+          if (sid) rememberProviderSession(chatId, provider, sid);
 
           if (event.is_error === true || subtype === 'error') {
             const errMsg = typeof event.result === 'string' ? event.result : 'Cursor agent returned an error.';
@@ -2633,18 +2713,22 @@ function createChatModule(httpServer, io, userConfig = {}) {
     if (data.thread_key !== undefined && (!threadKey || threadKey.length > 2048 || /[\x00-\x1f]/.test(threadKey))) {
       return reply(400, { error: 'Invalid thread_key' });
     }
+    if (threadKey.startsWith('dwc_') && (!deepWorkCapability || !threadKey.startsWith(`${deepWorkCapability}::`))) {
+      return reply(403, { error: 'The Companion thread does not match the active Deep Work capability.' });
+    }
     // SN-356: Computer access is an explicit per-turn opt-in from the
     // Companion checkbox. Absent/false = off. It applies to Deep Work turns
     // too: the owner's checkbox is the only authority, and silently forcing
     // Deep Work turns off made a checked box arm nothing (rework cycle 2).
     // A reopened Deep Work workspace has a new capability; resume the provider
     // session by the stable root scope so the conversation is not lost.
-    const sessionThreadKey = deepWorkCapability ? stableThreadKey(threadKey, activeScope.scopeKey) : threadKey;
-    const sessionScopeKey = computerAccessSessionKey(getSessionScopeKey(activeScope.scopeKey, sessionThreadKey), computerAccess);
+    const deepWork = Boolean(deepWorkCapability);
+    const sessionThreadKey = deepWork ? stableThreadKey(threadKey, activeScope.scopeKey) : threadKey;
+    const sessionScopeKey = computerAccessSessionKey(getSessionScopeKey(activeScope.scopeKey, sessionThreadKey, deepWork), computerAccess);
     const chatId = requestedTurnId || crypto.randomUUID();
     if (deepWorkCapability) appContext += `\n- companionTurnId: ${chatId}`;
     const pdfTextResults = await Promise.all(sanitizedPdfAttachments.map(doc => extractPdfText(doc.path)));
-    const supersededTurnIds = cancelRunningTurnsInScope(activeScope.scopeKey, threadKey);
+    const supersededTurnIds = cancelRunningTurnsInScope(activeScope.scopeKey, threadKey, sessionThreadKey, deepWork);
     logTrace('turn_created', {
       ...getRequestClientDetails(req),
       turn_id: chatId,
@@ -2704,20 +2788,19 @@ function createChatModule(httpServer, io, userConfig = {}) {
       }
     }
     if (data.link_content) parts.push('', 'Content from a linked URL the user shared:', data.link_content);
-    // Only embed history when there's no active Copilot session.
-    // With --resume, GH Copilot CLI maintains its own conversation memory.
-    const hasSession = (provider === 'ghcopilot' || provider === 'codex') && getProviderSession(provider, sessionScopeKey);
     const sanitizedHistory = sanitizeConversationHistory(data.history);
-    if (sanitizedHistory.length && !hasSession) {
-      const recent = sanitizedHistory.slice(-6);
-      parts.push('', 'Earlier in this conversation:');
-      for (const m of recent) {
+    const historyParts = sanitizedHistory.length ? [
+      '', 'Earlier in this conversation:',
+      ...sanitizedHistory.slice(-6).map(m => {
         const role = m.role === 'user' ? 'User' : 'Assistant';
         let text = m.content || '';
         if (role === 'Assistant' && text.length > 400) text = text.slice(0, 400) + '…';
-        parts.push(`${role}: ${text}`);
-      }
-    }
+        return `${role}: ${text}`;
+      }),
+    ] : [];
+    const historyIndex = parts.length;
+    const legacyHasSession = (provider === 'ghcopilot' || provider === 'codex') && getProviderSession(provider, sessionScopeKey);
+    if (!deepWork && !legacyHasSession) parts.push(...historyParts);
 
     // Include page_context in the message body so all providers receive the
     // note content.  buildCompactRolePrompt (Codex/GH Copilot) only keeps
@@ -2744,6 +2827,7 @@ function createChatModule(httpServer, io, userConfig = {}) {
       threadKey,
       sessionThreadKey,
       sessionScopeKey,
+      deepWork,
       workingDirectory: activeScope.workingDirectory,
       request: {
         message,
@@ -2791,11 +2875,14 @@ function createChatModule(httpServer, io, userConfig = {}) {
     };
     savePersistedJobRecord(chatId, jobs[chatId].record);
     recordUsage(provider, (data.model || '').trim());
+    const transcriptPrompt = deepWork && historyParts.length
+      ? [...parts.slice(0, historyIndex), ...historyParts, ...parts.slice(historyIndex)].join('\n')
+      : '';
     setImmediate(() => runChat(chatId, parts.join('\n'), sysText, provider, (data.model || '').trim(), {
       workingDirectory: activeScope.workingDirectory,
       scopeKey: activeScope.scopeKey,
-      threadKey,
-      sessionThreadKey,
+      resumeTurnId: typeof data.resume_turn_id === 'string' ? data.resume_turn_id : '',
+      transcriptPrompt,
       projectId: activeScope.project?.id || '',
       boundPort: companionApiTarget.port,
       computerAccess,
@@ -2986,15 +3073,19 @@ function createChatModule(httpServer, io, userConfig = {}) {
       // Server-authoritative live turns for one companion thread, matched by the
       // stable thread identity so a reopened Deep Work workspace (new
       // capability) still finds the turn it started before navigating away.
-      const requestedThreadKey = String(url.searchParams.get('thread_key') || '').trim();
-      const threadSessionKey = requestedThreadKey ? resolveStableThreadKey(requestedThreadKey) : '';
+      const lookup = workspaceThreadLookup(url);
+      if (!lookup) {
+        sendJson(res, 403, { error: 'A valid active Deep Work workspace thread is required.' });
+        return;
+      }
+      const threadSessionKey = lookup.sessionThreadKey;
       sendJson(res, 200, {
         messages: loadHistory(activeScope.scopeKey),
         active_turns: listActiveTurnSummaries(activeScope.scopeKey, includeAllScopes),
         ...(threadSessionKey ? {
           thread_session_key: threadSessionKey,
           thread_active_turns: listActiveTurnSummaries(activeScope.scopeKey, true)
-            .filter(turn => turn.session_thread_key === threadSessionKey),
+            .filter(turn => matchesWorkspaceThread(turn, lookup)),
         } : {}),
         stateScopeId: activeScope.scopeKey,
         projectId: activeScope.project?.id || '',
@@ -3025,10 +3116,16 @@ function createChatModule(httpServer, io, userConfig = {}) {
     if (sessionMatch && req.method === 'GET') {
       const chatId = decodeURIComponent(sessionMatch[1]);
       const activeScope = getActiveScopeSettings();
+      const lookup = url.searchParams.has('workspace') ? workspaceThreadLookup(url) : undefined;
+      if (lookup === null) {
+        sendJson(res, 403, { error: 'A valid active Deep Work workspace thread is required.' });
+        return;
+      }
       const detail = loadSessionDetail(
         chatId,
         activeScope.scopeKey,
-        url.searchParams.get('all_scopes') === '1'
+        url.searchParams.get('all_scopes') === '1',
+        lookup
       );
       if (!detail) {
         sendJson(res, 404, { error: 'Not found' });
@@ -3076,7 +3173,10 @@ function createChatModule(httpServer, io, userConfig = {}) {
         .filter(Boolean);
     },
     isThreadBusy(threadKey) {
-      return Object.values(jobs).some(job => job?.status === 'running' && String(job.threadKey || '') === String(threadKey || ''));
+      const key = String(threadKey || '');
+      const stable = resolveStableThreadKey(key);
+      return Object.values(jobs).some(job => job?.status === 'running' &&
+        (job.threadKey === key || (stable !== key && job.sessionThreadKey === stable)));
     },
     async startHostTurn(input) {
       const result = await acceptTurn({
@@ -3087,6 +3187,7 @@ function createChatModule(httpServer, io, userConfig = {}) {
         app_context: input.appContext,
         page_context: input.pageContext,
         thread_key: input.threadKey,
+        resume_turn_id: input.resumeTurnId,
         turn_id: input.turnId,
       }, null);
       return result.code === 200

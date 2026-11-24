@@ -74,6 +74,8 @@ export interface AiSidebarMessage {
   modelLabel?: string;
   isStreaming?: boolean;
   errorMessage?: string | null;
+  resumeTurnId?: string;
+  continuityNotice?: string;
   timeline?: AiSidebarTimelineEntry[];
 }
 
@@ -1647,6 +1649,9 @@ function AssistantMessageRow({
         )}
         {message.errorMessage ? (
           <p className="mt-2 text-xs text-destructive">{message.errorMessage}</p>
+        ) : null}
+        {message.continuityNotice ? (
+          <p className="mt-2 text-xs text-muted-foreground" role="status">{message.continuityNotice}</p>
         ) : null}
       </div>
     </div>

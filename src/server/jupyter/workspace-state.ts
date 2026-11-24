@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 import { normalizeDeepWorkRelativePath } from "@/lib/deep-work";
+import { isAiScope, type AiScope } from "@/lib/ai-sidebar";
 import { atomicReplaceFile, isUtf16Boundary, withFileMutation } from "@/server/atomic-file";
 import { getAppStateDir } from "@/server/app-state";
 import { readWorkspaceSource } from "@/server/jupyter/workspace-files";
@@ -81,17 +82,34 @@ async function readJson(filePath: string, maxBytes: number): Promise<unknown> {
   }
 }
 
-export async function readWorkspaceCompanion(request: WorkspaceStateRequest): Promise<{ scopes: Record<string, unknown> }> {
-  const filePath = path.join(await workspaceDirectory(request), "companion.json");
-  const value = await readJson(filePath, COMPANION_MAX_BYTES);
-  if (!value) return { scopes: {} };
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
+export async function readWorkspaceCompanion(request: WorkspaceStateRequest): Promise<{
+  scopes: Record<string, unknown>;
+  activeScope?: AiScope;
+}> {
+  const directory = await workspaceDirectory(request);
+  const [value, activeScope] = await Promise.all([
+    readJson(path.join(directory, "companion.json"), COMPANION_MAX_BYTES),
+    readJson(path.join(directory, "companion-scope.json"), 256).catch(() => null),
+  ]);
+  if (value !== null && (typeof value !== "object" || Array.isArray(value))) {
     throw new VaultError("WORKSPACE_STATE_INVALID", "Stored companion state is invalid.", 500);
   }
-  const scopes = (value as { scopes?: unknown }).scopes;
-  return scopes && typeof scopes === "object" && !Array.isArray(scopes)
-    ? { scopes: scopes as Record<string, unknown> }
-    : { scopes: {} };
+  const scopes = (value as { scopes?: unknown } | null)?.scopes;
+  return {
+    scopes: scopes && typeof scopes === "object" && !Array.isArray(scopes)
+      ? scopes as Record<string, unknown>
+      : {},
+    ...(isAiScope(activeScope) ? { activeScope } : {}),
+  };
+}
+
+export async function writeWorkspaceCompanionScope(request: WorkspaceStateRequest, activeScope: unknown): Promise<void> {
+  if (!isAiScope(activeScope)) {
+    throw new VaultError("INVALID_COMPANION_STATE", "Invalid active Companion scope.");
+  }
+  // Transcript saves, including background turns and Keep cleanup, do not own the selector.
+  const filePath = path.join(await workspaceDirectory(request), "companion-scope.json");
+  await atomicJsonWrite(filePath, activeScope, 256);
 }
 
 export async function writeWorkspaceCompanion(

@@ -79,6 +79,7 @@ export interface CompanionWakeHost {
     threadKey: string;
     message: string;
     history: Array<{ role: "user" | "assistant"; content: string }>;
+    resumeTurnId?: string;
     provider: string;
     model: string;
     appContext: string;
@@ -533,12 +534,17 @@ async function settleWake(
     const assistantMessageId = `wake-assistant-${crypto.randomUUID()}`;
 
     let history: Array<{ role: "user" | "assistant"; content: string }> = [];
+    let resumeTurnId: string | undefined;
     try {
       const sidecar = await readThreadSessions(record.storePath);
       const scopes = { ...(sidecar.scopes ?? {}) } as Record<string, Record<string, unknown>>;
       const session = { ...(scopes[record.scopeKey] ?? {}) } as Record<string, unknown>;
       const messages = Array.isArray(session.messages) ? (session.messages as unknown[]) : [];
       history = historyFrom(messages);
+      const previous = messages.at(-1) as { role?: unknown; resumeTurnId?: unknown } | undefined;
+      if (previous?.role === "assistant" && typeof previous.resumeTurnId === "string") {
+        resumeTurnId = previous.resumeTurnId;
+      }
       session.messages = [
         ...messages,
         { id: userMessageId, role: "user", content: message },
@@ -560,6 +566,7 @@ async function settleWake(
         threadKey: record.threadKey,
         message,
         history,
+        resumeTurnId,
         provider: record.provider,
         model: record.model,
         appContext: stripConnectionBlock(record.appContext),

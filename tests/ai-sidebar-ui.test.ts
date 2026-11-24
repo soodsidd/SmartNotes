@@ -460,9 +460,10 @@ describe("Companion Keep conversation toggle (SN-80)", () => {
   });
 
   it("discovers and reconciles active turns across restored scope selection", () => {
-    expect(NOTEBOOK_SHELL_SRC).toContain('fetch("/api/chat/history?all_scopes=1"');
+    expect(NOTEBOOK_SHELL_SRC).toContain("/api/chat/history?all_scopes=1${workspaceQuery}");
     expect(NOTEBOOK_SHELL_SRC).toContain("findCompanionActiveTurn(");
-    expect(NOTEBOOK_SHELL_SRC).toContain("setAiScope(targetScope)");
+    expect(NOTEBOOK_SHELL_SRC).toContain("if (!workspaceCapability) setVaultAiScope(targetScope)");
+    expect(NOTEBOOK_SHELL_SRC).toContain("disabled: !draft || !deepWorkReadyToSend");
   });
 });
 
