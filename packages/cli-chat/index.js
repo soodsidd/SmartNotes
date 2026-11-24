@@ -85,6 +85,9 @@ function getPdfParser() {
 
 /* ──────────────────── Default Config ─────────────────────────── */
 
+const DEEP_WORK_TRANSCRIPT_MESSAGES = 16;
+const DEEP_WORK_TRANSCRIPT_MESSAGE_CHARS = 4096;
+
 const DEFAULTS = {
   systemPrompt: 'You are a friendly, conversational AI assistant. Be helpful and natural in conversation.',
   workingDirectory: process.cwd(),
@@ -2789,13 +2792,18 @@ function createChatModule(httpServer, io, userConfig = {}) {
     }
     if (data.link_content) parts.push('', 'Content from a linked URL the user shared:', data.link_content);
     const sanitizedHistory = sanitizeConversationHistory(data.history);
-    const historyParts = sanitizedHistory.length ? [
+    // Windows Copilot sends -p through the command line, which has a much
+    // smaller budget than the stdin used by the other providers.
+    const expandedTranscript = deepWork && !(provider === 'ghcopilot' && process.platform === 'win32');
+    const recentHistory = expandedTranscript
+      ? sanitizedHistory.filter(({ content }) => content.trim()).slice(-DEEP_WORK_TRANSCRIPT_MESSAGES)
+      : sanitizedHistory.slice(-6);
+    const historyParts = recentHistory.length ? [
       '', 'Earlier in this conversation:',
-      ...sanitizedHistory.slice(-6).map(m => {
-        const role = m.role === 'user' ? 'User' : 'Assistant';
-        let text = m.content || '';
-        if (role === 'Assistant' && text.length > 400) text = text.slice(0, 400) + '…';
-        return `${role}: ${text}`;
+      ...recentHistory.map(({ role, content }) => {
+        const limit = expandedTranscript ? DEEP_WORK_TRANSCRIPT_MESSAGE_CHARS : role === 'assistant' ? 400 : Infinity;
+        const text = content.length > limit ? `${content.slice(0, limit)}…` : content;
+        return `${role === 'user' ? 'User' : 'Assistant'}: ${text}`;
       }),
     ] : [];
     const historyIndex = parts.length;

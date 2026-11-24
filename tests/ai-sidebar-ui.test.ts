@@ -465,6 +465,13 @@ describe("Companion Keep conversation toggle (SN-80)", () => {
     expect(NOTEBOOK_SHELL_SRC).toContain("if (!workspaceCapability) setVaultAiScope(targetScope)");
     expect(NOTEBOOK_SHELL_SRC).toContain("disabled: !draft || !deepWorkReadyToSend");
   });
+
+  it("keeps Deep Work unbound and blocks submit while a scope choice is pending", () => {
+    expect(NOTEBOOK_SHELL_SRC).toContain('activeProjectWorkspace && !restoredWorkspaceScope ? "" : companionThreadAddress.storePath');
+    expect(NOTEBOOK_SHELL_SRC).toContain("activeScope: activeProjectWorkspace ? restoredWorkspaceScope ?? null : aiScope");
+    expect(NOTEBOOK_SHELL_SRC).toContain("const deepWorkReadyToSend = deepWorkTranscriptReady &&");
+    expect(NOTEBOOK_SHELL_SRC).toMatch(/if \(\s*!draft \|\|\s*!deepWorkReadyToSend \|\|\s*busyOnSubmitThread\s*\)/);
+  });
 });
 
 describe("Top bar reload controls (AV-209)", () => {

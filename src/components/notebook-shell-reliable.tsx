@@ -1066,10 +1066,10 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     []
   );
   const [vaultAiScope, setVaultAiScope] = React.useState<AiScope>("whole");
-  const [workspaceAiScope, setWorkspaceAiScope] = React.useState<{ capability: string; scope: AiScope } | null>(null);
+  const [workspaceAiScope, setWorkspaceAiScope] = React.useState<{ capability: string; scope: AiScope | null } | null>(null);
   const [checkedWorkspaceThread, setCheckedWorkspaceThread] = React.useState<string | null>(null);
   const workspaceCapability = activeProjectWorkspace ? workspaceSession?.capability : undefined;
-  const restoredWorkspaceScope = workspaceAiScope?.capability === workspaceCapability ? workspaceAiScope?.scope : undefined;
+  const workspaceScopeSelection = workspaceAiScope?.capability === workspaceCapability ? workspaceAiScope?.scope : undefined;
   const workspaceScopeWriteRef = React.useRef<Promise<void>>(Promise.resolve());
   const [vaultKeepConversation, setKeepConversation] = React.useState(false);
   const keepConversation = Boolean(activeProjectWorkspace) || vaultKeepConversation;
@@ -1873,9 +1873,18 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   }, [allPages, draft]);
   const hasParentContext = isParentContextScopeAvailable(aiParentInfo);
   const hasSections = Boolean(draft?.sectionPath);
-  const aiScope = activeProjectWorkspace
-    ? normalizeAiScopeForAvailability(restoredWorkspaceScope ?? "whole", { hasSections, hasPageChildren: hasPageTreeScope, hasParentContext })
-    : vaultAiScope;
+  const aiScopeOptions = React.useMemo(
+    () =>
+      paperShellPath ? getAiScopeOptions({ hasSections: false, hasPageChildren: false, hasParentContext: false }) : getAiScopeOptions({
+        hasSections,
+        hasPageChildren: hasPageTreeScope,
+        hasParentContext,
+      }),
+    [hasParentContext, hasSections, hasPageTreeScope, paperShellPath]
+  );
+  const restoredWorkspaceScope = aiScopeOptions.find(({ value }) => value === workspaceScopeSelection)?.value;
+  const workspaceScopeChoiceRequired = workspaceScopeSelection !== undefined && !restoredWorkspaceScope;
+  const aiScope = activeProjectWorkspace ? restoredWorkspaceScope ?? "whole" : vaultAiScope;
   const aiSectionMarkdown = aiSection?.markdown ?? (aiScope === "section" ? draft?.content ?? "" : "");
 
   const aiPageTreeContext = React.useMemo(() => {
@@ -1912,16 +1921,6 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     });
   }, [aiParentInfo, aiScope, draft]);
 
-  const aiScopeOptions = React.useMemo(
-    () =>
-      paperShellPath ? getAiScopeOptions({ hasSections: false, hasPageChildren: false, hasParentContext: false }) : getAiScopeOptions({
-        hasSections,
-        hasPageChildren: hasPageTreeScope,
-        hasParentContext,
-      }),
-    [hasParentContext, hasSections, hasPageTreeScope, paperShellPath]
-  );
-
   const resolveDisplayedCompanionThread = React.useCallback((scope: AiScope) =>
     resolveCompanionThreadAddress({
       scope,
@@ -1932,7 +1931,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     }), [activeProjectWorkspace, workspaceCapability, paperShellPath, draft?.path, draft?.sectionPath, aiSection?.heading, companionSubtreeRootPath]);
 
   React.useEffect(() => {
-    if (!workspaceCapability || restoredWorkspaceScope || !vaultUiStateHydrated || isLoadingTree) return;
+    if (!workspaceCapability || workspaceScopeSelection !== undefined || !vaultUiStateHydrated || isLoadingTree) return;
     let ignore = false;
     void workspaceScopeWriteRef.current.then(() => restoreDeepWorkCompanionScope(workspaceCapability, aiScopeOptions.map(({ value }) => ({
       scope: value,
@@ -1944,7 +1943,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       if (!ignore) toast.error("Could not restore the Deep Work conversation. Reopen Companion to retry.");
     });
     return () => { ignore = true; };
-  }, [workspaceCapability, restoredWorkspaceScope, vaultUiStateHydrated, isLoadingTree, aiOpen, aiScopeOptions, resolveDisplayedCompanionThread]);
+  }, [workspaceCapability, workspaceScopeSelection, vaultUiStateHydrated, isLoadingTree, aiOpen, aiScopeOptions, resolveDisplayedCompanionThread]);
 
   const persistWorkspaceAiScope = React.useCallback((capability: string, scope: AiScope) => {
     workspaceScopeWriteRef.current = workspaceScopeWriteRef.current
@@ -7754,9 +7753,9 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   const companionProps = {
     pageTitle: paperShellTitle ?? draft?.title ?? "No note selected",
     contextPdfName: paperShellPath ? pdfReader?.fileName : undefined,
-    scopeLabel: aiScopeLabel,
+    scopeLabel: activeProjectWorkspace && !restoredWorkspaceScope ? "Choose conversation" : aiScopeLabel,
     tokenLabel: aiTokenLabel,
-    activeScope: aiScope,
+    activeScope: activeProjectWorkspace ? restoredWorkspaceScope ?? null : aiScope,
     scopeOptions: aiScopeOptions,
     keepConversation,
     onKeepConversationChange: handleKeepConversationChange,
@@ -7775,6 +7774,11 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     initialComposerDraft: aiComposerSnapshotRef.current.draft,
     initialComposerAttachments: aiComposerSnapshotRef.current.attachments,
     disabled: !draft || !deepWorkReadyToSend,
+    conversationStatus: activeProjectWorkspace && !deepWorkReadyToSend
+      ? workspaceScopeChoiceRequired
+        ? "Choose a Companion conversation to continue."
+        : "Loading the Companion conversation…"
+      : undefined,
     isTurnActive: displayedTurnActive,
     providers: aiProviders,
     activeProviderId: aiActiveProviderId,

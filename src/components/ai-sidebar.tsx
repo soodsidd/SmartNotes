@@ -553,17 +553,17 @@ function AiScopeControl({
   scopeLabel: string;
   tokenLabel: string;
   scopeOptions: AiScopeOption[];
-  activeScope: AiScope;
+  activeScope: AiScope | null;
   onScopeChange: (scope: AiScope) => void;
   mobile?: boolean;
   positionerClassName?: string;
 }) {
-  const canChooseScope = scopeOptions.length > 1;
+  const canChooseScope = scopeOptions.length > 1 || activeScope === null;
   // SN-202: make shared-scope behavior legible — section/page_tree are ONE chat
   // shared across pages, not a per-page chat. The chip carries a compact "Shared"
   // tag and the menu spells out each scope's sharing behavior.
-  const activeSharedLabel = getAiScopeSharedLabel(activeScope);
-  const chipTitle = activeSharedLabel
+  const activeSharedLabel = activeScope ? getAiScopeSharedLabel(activeScope) : null;
+  const chipTitle = !activeScope ? scopeLabel : activeSharedLabel
     ? `${scopeLabel} · ${tokenLabel} · ${activeSharedLabel} across pages`
     : `${scopeLabel} · ${tokenLabel}`;
 
@@ -603,19 +603,19 @@ function AiScopeControl({
         data-testid={mobile ? "ai-scope-control-mobile" : "ai-scope-control"}
         title={chipTitle}
         aria-label={
-          activeSharedLabel
+          !activeScope ? scopeLabel : activeSharedLabel
             ? `Context scope: ${scopeLabel} (shared chat across pages)`
             : `Context scope: ${scopeLabel}`
         }
       >
         <span className="size-1.5 shrink-0 rounded-full bg-[color:var(--accent)]" />
-        <span className="truncate">{mobile ? scopeLabel : `${scopeLabel} · ${tokenLabel}`}</span>
+        <span className="truncate">{mobile || !activeScope ? scopeLabel : `${scopeLabel} · ${tokenLabel}`}</span>
         {sharedTag}
         <ChevronDown className="size-2.5 shrink-0 opacity-60" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-[min(100vw-2rem,17rem)]" positionerClassName={positionerClassName}>
         <DropdownMenuRadioGroup
-          value={activeScope}
+          value={activeScope ?? ""}
           onValueChange={(value) => onScopeChange(value as AiScope)}
         >
           {scopeOptions.map((option) => {
@@ -802,7 +802,7 @@ interface AiConversationProps {
   contextPdfName?: string;
   scopeLabel: string;
   tokenLabel: string;
-  activeScope: AiScope;
+  activeScope: AiScope | null;
   scopeOptions: AiScopeOption[];
   keepConversation: boolean;
   onKeepConversationChange: (checked: boolean) => void;
@@ -820,6 +820,7 @@ interface AiConversationProps {
   initialComposerDraft?: string;
   initialComposerAttachments?: AiComposerAttachment[];
   disabled?: boolean;
+  conversationStatus?: string;
   isTurnActive?: boolean;
   mobile?: boolean;
   providers?: AiProvider[];
@@ -1679,6 +1680,7 @@ function AiConversation({
   initialComposerDraft = "",
   initialComposerAttachments = [],
   disabled,
+  conversationStatus,
   isTurnActive,
   mobile,
   providers,
@@ -2281,7 +2283,9 @@ function AiConversation({
           data-testid="ai-transcript"
         >
           {messages.length === 0 && cellWakes.length === 0 ? (
-            <EmptyConversation disabled={disabled} />
+            conversationStatus
+              ? <p role="status" className="my-auto py-4 text-center text-sm text-muted-foreground">{conversationStatus}</p>
+              : <EmptyConversation disabled={disabled} />
           ) : (
             messages.map((message) => {
               const isUser = message.role === "user";

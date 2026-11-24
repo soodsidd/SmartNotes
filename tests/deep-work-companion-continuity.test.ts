@@ -187,13 +187,24 @@ describe("SN-428 reopening the active Deep Work conversation", () => {
   const vaultRootPage = "Fixture/Research/sensor-notebook.html";
   const wholeTurnId = "c9cc806f-d44d-4667-9b96-95e210b88749";
   const pageTreeTurnId = "cac7168c-e155-47f3-b7e6-9aaacac72762";
-  const olderWhole = [{ id: "whole-u", role: "user", content: "Classify the greenhouse fan." },
+  const staleWholeTranscript = [{ id: "whole-u", role: "user", content: "Continue classifying the greenhouse fan." },
     { id: "whole-a", role: "assistant", content: "The circulation fan is in zone C." }] as const;
-  const newerTree = [
-    ...Array.from({ length: 89 }, (_, i) => ({
-      id: `tree-${i}`,
+  const workshopRequest = "Plan a calibration workshop for volunteers.\n".padEnd(4013, "Review the training station and its checklist. ") +
+    " End with a supervised blind calibration of sensor B.";
+  const workshopReply = "Workshop plan: assign rotating groups to three calibration stations.\n".padEnd(850, "Log each reading before checking the reference. ") +
+    " Finish with a blind comparison against the reference sensor.";
+  const pageTreeTranscript = [
+    ...Array.from({ length: 31 }, (_, i) => ({
+      id: `tree-archived-${i}`,
       role: i % 2 === 0 ? "user" : "assistant",
-      content: `Calibration fixture message ${i + 1}.`,
+      content: `Archived calibration fixture message ${i + 1}.`,
+    })),
+    { id: "tree-workshop-u", role: "user", content: workshopRequest },
+    { id: "tree-workshop-a", role: "assistant", content: workshopReply },
+    ...Array.from({ length: 12 }, (_, i) => ({
+      id: `tree-recent-${i}`,
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: `Recent calibration fixture message ${i + 1}.`,
     })),
     { id: "tree-u", role: "user", content: "Which calibration sensor drifted?" },
     { id: "tree-a", role: "assistant", content: "Sensor B drifted after the second sweep." },
@@ -223,6 +234,12 @@ describe("SN-428 reopening the active Deep Work conversation", () => {
 
   function address(capability: string, scope: AiScope) {
     return resolveCompanionThreadAddress({ scope, activePath: capability, subtreeRootPath: vaultRootPage });
+  }
+
+  function restore(capability: string) {
+    return restoreDeepWorkCompanionScope(capability, (["whole", "page_tree"] as const).map((scope) => ({
+      scope, address: address(capability, scope),
+    })));
   }
 
   async function http(url: string, method = "GET", body?: Record<string, unknown>) {
@@ -273,7 +290,7 @@ describe("SN-428 reopening the active Deep Work conversation", () => {
     const stateDir = path.join(root, "chat-state");
     fs.mkdirSync(stateDir);
     fs.writeFileSync(path.join(stateDir, "settings.json"), JSON.stringify({ codexCommand: "fixture-codex" }));
-    // Seed the exact pre-SN-428 registry layout for the older Whole thread.
+    // Seed the pre-SN-428 registry layout for the stale Whole provider session.
     fs.writeFileSync(path.join(stateDir, "copilot-sessions.json"), JSON.stringify({ codex: {
       [`${JSON.stringify(["thread", `${scopeKey(issued)}::whole`])}#computer-off`]: "obsolete-whole-session",
     } }));
@@ -286,7 +303,7 @@ describe("SN-428 reopening the active Deep Work conversation", () => {
         scopeKey: scopeKey(capability), workingDirectory: root, companionBridgeRoot: path.join(root, "bridge"),
       }),
     });
-    vaultScopes = { page_tree: { messages: newerTree, updatedAt: "2026-11-22T12:00:00Z" } };
+    vaultScopes = { page_tree: { messages: pageTreeTranscript, updatedAt: "2026-11-22T12:00:00Z" } };
     fetchMock = jest.spyOn(global, "fetch").mockImplementation(async (input, init) => {
       const req = new Request(new URL(String(input), "http://fixture.local"), init);
       const url = new URL(req.url);
@@ -298,7 +315,7 @@ describe("SN-428 reopening the active Deep Work conversation", () => {
     });
     const seed = await PUT(new Request("http://fixture.local/api/workspace/companion", {
       method: "PUT", body: JSON.stringify({ workspace: issued, scopes: {
-        whole: { messages: olderWhole, updatedAt: "2026-11-21T12:00:00Z" },
+        whole: { messages: staleWholeTranscript, updatedAt: "2026-11-23T12:00:00Z" },
       } }),
     }));
     expect(seed.status).toBe(200);
@@ -327,13 +344,26 @@ describe("SN-428 reopening the active Deep Work conversation", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it("reopens on the newer Page tree transcript, then honors an explicit Whole switch", async () => {
-    const threads = (["whole", "page_tree"] as const).map((scope) => ({ scope, address: address(reopened, scope) }));
+  it("requires a choice with older Page tree and newer stale Whole activity, then continues the chosen conversation across reissue", async () => {
     expect(issued).not.toBe(reopened);
-    const selected = await restoreDeepWorkCompanionScope(reopened, threads);
+    expect(await restore(reopened)).toBeNull();
+    expect(providers).toHaveLength(0);
+    await saveDeepWorkCompanionScope(reopened, "page_tree");
+    const reissued = await issue(resolveWorkspaceCapability(reopened).realRoot);
+    expect(reissued).not.toBe(reopened);
+    const selected = await restore(reissued);
     expect(selected).toBe("page_tree");
-    const tree = await continueOn(reopened, selected, { turnId: pageTreeTurnId });
+    if (!selected) throw new Error("The explicit selection was lost.");
+
+    expect(pageTreeTranscript).toHaveLength(47);
+    expect(pageTreeTranscript.at(-16)?.content).toBe(workshopRequest);
+    expect(workshopRequest).toHaveLength(4066);
+    expect(pageTreeTranscript.at(-15)?.content).toBe(workshopReply);
+    const tree = await continueOn(reissued, selected, { turnId: pageTreeTurnId });
     expect(tree.provider.args).not.toContain("resume");
+    expect(tree.provider.prompt).toContain(workshopRequest);
+    expect(tree.provider.prompt).toContain(workshopReply);
+    expect(tree.provider.prompt).not.toContain("Archived calibration fixture");
     expect(tree.provider.prompt).toContain("Sensor B drifted after the second sweep.");
     expect(tree.provider.prompt).not.toContain("circulation fan");
     tree.provider.complete("calibration-session", "Re-run the sweep using sensor B.");
@@ -344,24 +374,63 @@ describe("SN-428 reopening the active Deep Work conversation", () => {
     });
 
     await saveDeepWorkCompanionScope(issued, "whole");
-    vaultScopes.page_tree = { messages: newerTree, activeTurn: {
+    vaultScopes.page_tree = { messages: pageTreeTranscript, activeTurn: {
       turnId: "a-page-tree-reply", assistantMessageId: "tree-a", startedAt: Date.now(), lastSeq: -1,
     } };
-    expect(await restoreDeepWorkCompanionScope(reopened, threads)).toBe("whole");
+    expect(await restore(reissued)).toBe("whole");
     expect(await fetchCompanionSessions(other)).toMatchObject({ scopes: {} });
     expect((await fetchCompanionSessions(other)).activeScope).toBeUndefined();
-    const whole = await continueOn(reopened, "whole", { turnId: wholeTurnId });
+    const whole = await continueOn(reissued, "whole", { turnId: wholeTurnId });
     expect(whole.provider.args).not.toContain("obsolete-whole-session");
     expect(whole.provider.prompt).toContain("The circulation fan is in zone C.");
     expect(whole.provider.prompt).not.toContain("Sensor B drifted");
     whole.provider.complete("new-whole-session", "Inspect the fan in zone C.");
-    expect((await fetchCompanionSessions(vaultRootPage)).scopes.page_tree.messages.at(-1)?.content).toBe(newerTree.at(-1)?.content);
+    expect((await fetchCompanionSessions(vaultRootPage)).scopes.page_tree.messages.at(-1)?.content).toBe(pageTreeTranscript.at(-1)?.content);
+  });
+
+  it("automatically restores a lone active pointer and defaults an empty workspace to Whole", async () => {
+    const cleared = await PUT(new Request("http://fixture.local/api/workspace/companion", {
+      method: "PUT", body: JSON.stringify({ workspace: reopened, scopes: {
+        whole: { messages: [{ role: "assistant", content: " " }] },
+      } }),
+    }));
+    expect(cleared.status).toBe(200);
+    vaultScopes = {};
+    expect(await restore(reopened)).toBe("whole");
+    vaultScopes = { page_tree: { messages: pageTreeTranscript } };
+    expect(await restore(reopened)).toBe("page_tree");
+    vaultScopes = { page_tree: { messages: [], activeTurn: {
+      turnId: pageTreeTurnId, assistantMessageId: "pending", startedAt: 1000, lastSeq: -1,
+    } } };
+    expect(await restore(reopened)).toBe("page_tree");
+  });
+
+  it("bounds Deep Work fallback and keeps the non-Deep Work history window", async () => {
+    const oversizedReply = "a".repeat(5000) + "Reply overflow";
+    const history = [...pageTreeTranscript.slice(0, -1), { role: "assistant" as const, content: oversizedReply }];
+    vaultScopes.page_tree = { messages: [...history, { role: "assistant", content: " " }] };
+    const tree = await continueOn(issued, "page_tree");
+    expect(tree.provider.prompt).toContain(workshopRequest);
+    expect(tree.provider.prompt).toContain(`Assistant: ${"a".repeat(4096)}…`);
+    expect(tree.provider.prompt).not.toContain("Reply overflow");
+    tree.provider.complete("bounded-calibration-session", "Calibration results recorded.");
+
+    const note = await http("/api/chat/send", "POST", buildAiTurnRequest({
+      threadKey: `${vaultRootPage}::page_tree`, message: "Continue", history,
+      providerId: "codex", pageContext: "", operatingContext: "",
+    }));
+    expect(note.status).toBe(200);
+    launch.shift()?.();
+    const provider = providers.at(-1)!;
+    expect(provider.prompt).toContain(`Assistant: ${"a".repeat(400)}…`);
+    expect(provider.prompt).not.toContain(workshopRequest);
+    provider.complete("vault-calibration-session", "Vault note results recorded.");
   });
 
   it("uses only the verified provider binding after reissue and falls back if Codex rejects it", async () => {
     const tree = await continueOn(issued, "page_tree");
     tree.provider.complete("verified-calibration-session", "Use the reference sensor.");
-    vaultScopes.page_tree = { messages: [...newerTree, {
+    vaultScopes.page_tree = { messages: [...pageTreeTranscript, {
       id: "tree-bound", role: "assistant", content: "Use the reference sensor.", resumeTurnId: tree.turnId,
     }] };
 

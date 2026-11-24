@@ -39,7 +39,7 @@ export async function fetchCompanionSessions(path: string): Promise<CompanionSid
 export async function restoreDeepWorkCompanionScope(
   workspace: string,
   threads: Array<{ scope: AiScope; address: CompanionThreadAddress }>
-): Promise<AiScope> {
+): Promise<AiScope | null> {
   const sidecar = await fetchCompanionSessions(workspace);
   if (sidecar.activeScope) return sidecar.activeScope;
 
@@ -48,18 +48,12 @@ export async function restoreDeepWorkCompanionScope(
   const stores = new Map<string, CompanionSidecar>([[workspace, sidecar]]);
   const otherPaths = [...new Set(threads.map(({ address }) => address.storePath))].filter((path) => path !== workspace);
   await Promise.all(otherPaths.map(async (path) => stores.set(path, await fetchCompanionSessions(path))));
-  let latestScope: AiScope = "whole";
-  let latestActivity = -1;
-  for (const { scope, address } of threads) {
+  const populatedThreads = threads.filter(({ address }) => {
     const session = getCompanionScopeSession(stores.get(address.storePath), address.scopeKey);
-    if (!session || (!session.activeTurn && session.messages.length === 0)) continue;
-    const activity = Math.max(Date.parse(session.updatedAt ?? "") || 0, session.activeTurn?.startedAt ?? 0);
-    if (activity > latestActivity) {
-      latestScope = scope;
-      latestActivity = activity;
-    }
-  }
-  return latestScope;
+    return session?.activeTurn || session?.messages.some(({ content }) => content.trim().length > 0);
+  });
+  // Timestamps record activity, which can include a turn sent after a wrong reopen.
+  return populatedThreads.length > 1 ? null : populatedThreads[0]?.scope ?? "whole";
 }
 
 export async function saveDeepWorkCompanionScope(workspace: string, activeScope: AiScope): Promise<void> {
