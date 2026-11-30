@@ -431,6 +431,9 @@ app.prepare().then(async () => {
     },
     resolveDeepWorkTurn,
     resolveDeepWorkScopeKey,
+    // SN-431: Computer-OFF Codex turns reuse a warm `codex app-server`.
+    // SMART_NOTES_CODEX_WARM=0 falls back to spawn-per-turn `codex exec`.
+    codexWarmProcess: process.env.SMART_NOTES_CODEX_WARM !== '0',
     systemPrompt: getSystemPrompt,
     welcomeMessage:
       'Hi! Ask me about your notes. Vault writes save on disk immediately; click Reload in the editor to view updates.'

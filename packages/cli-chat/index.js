@@ -37,11 +37,14 @@ const {
 const { createTraceLogger } = require('./trace-log');
 const { createCommandTracker } = require('./command-activity');
 const { createProviderCatalog } = require('./provider-catalog');
+const { createCodexWarmPool } = require('./codex-warm');
 
 // On Windows providers are launched through a cmd.exe shim (shell: true), so a
 // plain proc.kill() ends only the shell and leaves the provider CLI running in
 // the background after Stop. Kill the whole tree instead.
 function killProcessTree(proc) {
+  // SN-431: a turn on the shared warm Codex process is interrupted, never killed.
+  if (proc && typeof proc.cancelWarmTurn === 'function') { proc.cancelWarmTurn(); return; }
   if (!proc || proc.pid === undefined) return;
   if (process.platform === 'win32') {
     try {
@@ -104,6 +107,8 @@ const DEFAULTS = {
   idleWarningMs: 30_000,
   idleKillMs: 0,               // 0 = no idle-kill (codex/claude tool calls can run silently for >90s)
   providerExitGraceMs: 10_000, // SN-429: after a provider's completion event, kill it if it has not exited by then
+  codexWarmProcess: false,     // SN-431: run Computer-OFF Codex turns on a warm `codex app-server` (Smart Notes enables it)
+  codexWarmIdleMs: 10 * 60_000, // SN-431: shut the warm Codex process down after this long without turns
   maxHistoryJobs: 20,
   urlFetchMaxChars: 8000,
   verbose: true,
@@ -637,10 +642,19 @@ function parseCursorModelsOutput(output) {
   return uniqueStrings(matches);
 }
 
+// SN-431: `codex exec --help` is a process spawn on the turn path; cache the
+// answer per command for a few minutes.
+const CODEX_WEB_SEARCH_PROBE_TTL_MS = 10 * 60_000;
+const codexWebSearchProbeCache = new Map();
 function codexSupportsWebSearchConfig(codexSpec) {
   if (!codexSpec) return false;
+  const cacheKey = JSON.stringify([codexSpec.cmd, codexSpec.baseArgs || []]);
+  const cached = codexWebSearchProbeCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < CODEX_WEB_SEARCH_PROBE_TTL_MS) return cached.value;
   const helpText = captureCommandOutput(codexSpec.cmd, [...(codexSpec.baseArgs || []), 'exec', '--help']);
-  return /tools\.web_search/i.test(String(helpText || ''));
+  const value = /tools\.web_search/i.test(String(helpText || ''));
+  codexWebSearchProbeCache.set(cacheKey, { at: Date.now(), value });
+  return value;
 }
 
 function pickHighestQualityModel(provider, models) {
@@ -816,6 +830,97 @@ function createChatModule(httpServer, io, userConfig = {}) {
     } catch {
       // Trace logging must never break chat behavior.
     }
+  }
+
+  // SN-431: warm `codex app-server` processes for Computer-OFF Codex turns.
+  const codexWarmPool = cfg.codexWarmProcess
+    ? createCodexWarmPool({
+        spawnFn: (command, args, options) => spawn(command, args, options),
+        logTrace,
+        idleMs: Number.isFinite(cfg.codexWarmIdleMs) ? cfg.codexWarmIdleMs : DEFAULTS.codexWarmIdleMs,
+      })
+    : null;
+
+  /**
+   * Launch config for a warm Codex process that matches this Computer-OFF
+   * `codex exec` turn, or null when the turn must use spawn-per-turn.
+   * `codex app-server` has no --ignore-user-config, so the owner's config is
+   * neutralised explicitly: every user MCP server is disabled, plugins, apps
+   * and hooks are off, notify is cleared, and the computer tools stay
+   * disabled. The process is then checked at start: if anything other than
+   * smart_notes_companion exposes tools, it is not used. Model and effort are
+   * always passed explicitly, so the owner's config never changes them.
+   */
+  function buildCodexWarmSpec({ spec, execArgs, model, effort, workingDirectory, boundPort, companionMcp }) {
+    if (!spec || !model || !effort || !companionMcp?.root) return null;
+    const userMcpServers = readCodexUserMcpServerNames();
+    if (!userMcpServers) return null;
+    const processArgs = [];
+    for (let i = 0; i < execArgs.length; i++) {
+      const arg = execArgs[i];
+      if (arg === '--ignore-user-config') continue;
+      if (arg === '--sandbox') { i++; continue; } // per thread below
+      if (arg === '--disable' || arg === '-c') { processArgs.push(arg, execArgs[++i]); continue; }
+      return null; // an exec flag with no app-server equivalent: stay on exec
+    }
+    for (const feature of ['plugins', 'apps', 'hooks']) processArgs.push('--disable', feature);
+    processArgs.push('-c', 'notify=[]');
+    for (const name of userMcpServers) {
+      if (name !== 'smart_notes_companion') processArgs.push('-c', `mcp_servers.${name}.enabled=false`);
+    }
+    const args = [...spec.baseArgs, 'app-server', ...processArgs];
+    const port = normalizeBoundPort(boundPort);
+    const key = crypto.createHash('sha256')
+      .update(JSON.stringify([spec.cmd, args, port, workingDirectory, codexUserConfigStamp()]))
+      .digest('hex');
+    return {
+      key,
+      cmd: spec.cmd,
+      args,
+      spawnOpts: {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        cwd: workingDirectory,
+        env: buildCompanionProviderEnv(process.env, port, ''),
+        shell: spec.shell,
+      },
+      allowedMcpServers: ['smart_notes_companion'],
+      requiredMcpServers: ['smart_notes_companion'],
+      thread: {
+        cwd: workingDirectory,
+        model,
+        sandbox: 'read-only',
+        approvalPolicy: 'never',
+        config: { model_reasoning_effort: effort },
+        ephemeral: false,
+      },
+      turn: { model, effort, approvalPolicy: 'never' },
+    };
+  }
+
+  function codexUserConfigPath() {
+    return path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'config.toml');
+  }
+
+  function codexUserConfigStamp() {
+    try {
+      const st = fs.statSync(codexUserConfigPath());
+      return `${st.mtimeMs}:${st.size}`;
+    } catch { return 'none'; }
+  }
+
+  /** `[mcp_servers.<name>]` tables in the owner's Codex config; null if a name can't be overridden safely. */
+  function readCodexUserMcpServerNames() {
+    let text = '';
+    try { text = fs.readFileSync(codexUserConfigPath(), 'utf8'); } catch { return []; }
+    const names = new Set();
+    for (const m of text.matchAll(/^\s*\[\s*mcp_servers\s*\.\s*("[^"]*"|'[^']*'|[^\].\s]+)/gm)) {
+      const name = m[1].replace(/^["']|["']$/g, '');
+      if (!/^[A-Za-z0-9_-]+$/.test(name)) return null;
+      names.add(name);
+    }
+    if (/^\s*mcp_servers\s*=/m.test(text) || /^\s*mcp_servers\s*\.\s*[^=\s]+\s*\.\s*command\s*=/m.test(text)) return null;
+    return [...names];
   }
 
   function getRequestClientDetails(req) {
@@ -2015,11 +2120,13 @@ function createChatModule(httpServer, io, userConfig = {}) {
       exiting[1].procClosed.then(() => runChat(chatId, prompt, systemPrompt, provider, model, runOptions));
       return;
     }
-    let existingSession = getProviderSession(provider, sessionScopeKey);
+    // SN-431: a warm-process fallback reruns on exactly the session it targeted.
+    const warmFallbackSession = typeof runOptions.warmFallbackSession === 'string' ? runOptions.warmFallbackSession : null;
+    let existingSession = warmFallbackSession ?? getProviderSession(provider, sessionScopeKey);
     if (job.deepWork) {
       const binding = sessionState[provider]?.[sessionScopeKey];
-      existingSession = runOptions.resumeTurnId && binding?.turnId === runOptions.resumeTurnId && typeof binding.id === 'string'
-        ? binding.id : '';
+      existingSession = warmFallbackSession ?? (runOptions.resumeTurnId && binding?.turnId === runOptions.resumeTurnId && typeof binding.id === 'string'
+        ? binding.id : '');
       // A provider may have advanced its transcript before a turn fails or is
       // cancelled. Only a subsequent successful completion can rebind it.
       if (binding) clearProviderSession(provider, sessionScopeKey);
@@ -2080,6 +2187,7 @@ function createChatModule(httpServer, io, userConfig = {}) {
     });
 
     let cmd, args, stdinData;
+    let warmTurn = null;
     let claudeSystemPromptCleanup = null;
     const boundPort = normalizeBoundPort(runOptions.boundPort);
     // Ensure vault-tool.mjs / companion shell hits THIS server, including a
@@ -2179,6 +2287,48 @@ function createChatModule(httpServer, io, userConfig = {}) {
         : !hasSystemPrompt
             ? providerPrompt
             : buildCompactRolePrompt(providerPrompt, normalizedSystemPrompt, agentInfo?.name || 'Assistant');
+      // SN-431: a Computer-OFF turn runs on the warm Codex process when one is
+      // ready for this exact config. Otherwise this turn spawns `codex exec` as
+      // before and a warm process starts in the background for the next turn.
+      // Computer-ON turns always spawn: their shell needs this turn's env.
+      if (codexWarmPool && runOptions.codexWarm !== false && !computerAccess && turnSandboxCfg.codex?.computerAccessDisabled) {
+        const warmSpec = buildCodexWarmSpec({
+          spec,
+          execArgs: codexExecArgs(turnSandboxCfg, {
+            webSearchSupported: codexSupportsWebSearchConfig(spec),
+            resume: false,
+            companionMcp: runOptions.companionMcp,
+          }),
+          model: m,
+          effort,
+          workingDirectory,
+          boundPort,
+          companionMcp: runOptions.companionMcp,
+        });
+        const warmServer = warmSpec ? codexWarmPool.getReady(warmSpec) : null;
+        logTrace('codex_warm_select', {
+          turn_id: chatId,
+          eligible: !!warmSpec,
+          warm: !!warmServer,
+          child_pid: warmServer?.pid || 0,
+        });
+        if (warmServer) {
+          warmTurn = {
+            server: warmServer,
+            threadId: existingSession || '',
+            threadStartParams: warmSpec.thread,
+            threadResumeParams: {
+              cwd: warmSpec.thread.cwd,
+              model: warmSpec.thread.model,
+              sandbox: warmSpec.thread.sandbox,
+              approvalPolicy: warmSpec.thread.approvalPolicy,
+              config: warmSpec.thread.config,
+            },
+            turnParams: warmSpec.turn,
+          };
+          tracedCommand = `${spec.displayCommand || spec.cmd} app-server (warm)`;
+        }
+      }
 
     } else if (provider === 'cursor') {
       const cursorSpec = getCursorAgentSpec();
@@ -2242,7 +2392,9 @@ function createChatModule(httpServer, io, userConfig = {}) {
 
     let proc;
     try {
-      proc = spawn(cmd, args, spawnOpts);
+      proc = warmTurn
+        ? codexWarmPool.startTurn(warmTurn.server, { chatId, ...warmTurn })
+        : spawn(cmd, args, spawnOpts);
       job.proc = proc;
       job.procClosed = new Promise((resolve) => { job.resolveProcClosed = resolve; });
       logTrace('provider_spawned', {
@@ -2253,6 +2405,7 @@ function createChatModule(httpServer, io, userConfig = {}) {
         arg_count: Array.isArray(args) ? args.length : 0,
         child_pid: proc.pid || 0,
         model: model || getProviderModel(settings, provider),
+        warm: !!warmTurn,
         resume: !!existingSession,
         provider_input_chars: typeof stdinData === 'string'
           ? stdinData.length
@@ -2419,6 +2572,14 @@ function createChatModule(httpServer, io, userConfig = {}) {
       if (lineBuffer.trim()) {
         parseLine(lineBuffer, provider, chatId, streamed, s => { streamed = s; }, verboseEnabled, setSawTerminal);
         lineBuffer = '';
+      }
+      // SN-431: the warm Codex process failed before this turn produced output
+      // or ran a tool. Rerun the same turn with spawn-per-turn on the same
+      // provider session, so the turn is never lost.
+      if (proc.warmFallback && !job.providerStarted && !job.errorEmitted && !hasVisibleTurnOutput(job)) {
+        logTrace('codex_warm_fallback_relaunch', { turn_id: chatId, reason: proc.fallbackReason || '' });
+        runChat(chatId, prompt, systemPrompt, provider, model, { ...runOptions, codexWarm: false, warmFallbackSession: existingSession || '' });
+        return;
       }
       if (job.resumeRejected && !job.providerSessionId && !job.providerStarted && !job.errorEmitted && !hasVisibleTurnOutput(job)) {
         // Same durable turn, same tools and access, and a single fresh launch.
