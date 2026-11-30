@@ -87,6 +87,9 @@ function getPdfParser() {
 
 const DEEP_WORK_TRANSCRIPT_MESSAGES = 16;
 const DEEP_WORK_TRANSCRIPT_MESSAGE_CHARS = 4096;
+// SN-430: sent instead of the page on a resumed provider session that already
+// holds this exact page context from an earlier completed turn.
+const UNCHANGED_PAGE_CONTEXT_NOTE = 'Current note content: unchanged since your previous turn in this conversation, so it is not repeated here. Use the copy you already have; call page_get only if you need to re-read it.';
 
 const DEFAULTS = {
   systemPrompt: 'You are a friendly, conversational AI assistant. Be helpful and natural in conversation.',
@@ -880,6 +883,22 @@ function createChatModule(httpServer, io, userConfig = {}) {
     const session = sessionState?.[provider]?.[scopeKey];
     return typeof session === 'string' ? session : '';
   }
+
+  // SN-430: the page context each provider session already holds, keyed by
+  // provider + session id. Written only when a turn completes on that session,
+  // so it never claims a page the session did not receive. In memory only: a
+  // server restart costs one full resend, never a missing page.
+  const sessionPageFingerprints = new Map();
+  const MAX_SESSION_PAGE_FINGERPRINTS = 500;
+  const pageFingerprintKey = (provider, sessionId) => `${provider}\u0000${sessionId}`;
+  function rememberSessionPageFingerprint(provider, sessionId, fingerprint) {
+    const key = pageFingerprintKey(provider, sessionId);
+    sessionPageFingerprints.delete(key);
+    sessionPageFingerprints.set(key, fingerprint);
+    while (sessionPageFingerprints.size > MAX_SESSION_PAGE_FINGERPRINTS) {
+      sessionPageFingerprints.delete(sessionPageFingerprints.keys().next().value);
+    }
+  }
   function getSessionScopeKey(scopeKey, threadKey = '', deepWork = false) {
     return threadKey ? JSON.stringify([deepWork ? 'deep-work-thread' : 'thread', threadKey]) : scopeKey;
   }
@@ -932,6 +951,7 @@ function createChatModule(httpServer, io, userConfig = {}) {
   }
   function rememberProviderSession(chatId, provider, sessionId) {
     const job = ensureJob(chatId);
+    job.pageSessionId = sessionId;
     if (job.deepWork) job.providerSessionId = sessionId;
     else setProviderSession(provider, sessionId, job.sessionScopeKey || job.scopeKey || buildScopeKey(appId, job.projectId || ''));
   }
@@ -1640,12 +1660,28 @@ function createChatModule(httpServer, io, userConfig = {}) {
     if (typeof job.clearIdleTimers === 'function') job.clearIdleTimers();
     job.doneEmitted = true;
     job.status = status || job.status || 'completed';
+    settleSessionPageFingerprint(job);
     if (job.deepWork && job.status === 'completed' && !job.errorEmitted && job.providerSessionId) {
       setProviderSession(job.provider, { id: job.providerSessionId, turnId: chatId }, job.sessionScopeKey);
       extra = { ...extra, resume_turn_id: chatId };
     }
     if (job.commandTracker) for (const command of job.commandTracker.drain()) emitTurnEvent(chatId, 'command', command);
     emitTurnEvent(chatId, 'done', { status: status || 'completed', ...extra });
+  }
+
+  function settleSessionPageFingerprint(job) {
+    const delivery = job.pageContextDelivery;
+    if (!delivery?.fingerprint) return;
+    const sessionId = job.pageSessionId || delivery.sessionId;
+    if (job.status === 'completed' && !job.errorEmitted && sessionId) {
+      // A reference only proves the page to the session that already had it.
+      if (delivery.mode === 'full' || sessionId === delivery.sessionId) {
+        rememberSessionPageFingerprint(job.provider, sessionId, delivery.fingerprint);
+      }
+    } else if (delivery.mode === 'full' && delivery.sessionId) {
+      // The resumed session may or may not have kept the new page: resend next time.
+      sessionPageFingerprints.delete(pageFingerprintKey(job.provider, delivery.sessionId));
+    }
   }
 
   function asPositiveInt(value) {
@@ -1996,6 +2032,24 @@ function createChatModule(httpServer, io, userConfig = {}) {
       job.resumingProviderSession = existingSession;
       job.resumeRejected = false;
     }
+    // SN-430: a resumed session that already holds this exact page context gets
+    // a short reference instead of the full page. `prompt` itself stays full so
+    // a rejected-resume relaunch or transcript fallback still sends the page.
+    const pageContext = runOptions.pageContext || null;
+    let providerPrompt = prompt;
+    let pageContextMode = pageContext?.fingerprint ? 'full' : 'none';
+    if (pageContext?.fingerprint && existingSession &&
+        sessionPageFingerprints.get(pageFingerprintKey(provider, existingSession)) === pageContext.fingerprint) {
+      const at = String(prompt).lastIndexOf(pageContext.part);
+      if (at >= 0) {
+        providerPrompt = `${prompt.slice(0, at)}${UNCHANGED_PAGE_CONTEXT_NOTE}${prompt.slice(at + pageContext.part.length)}`;
+        pageContextMode = 'unchanged_reference';
+      }
+    }
+    job.pageSessionId = '';
+    job.pageContextDelivery = pageContext?.fingerprint
+      ? { fingerprint: pageContext.fingerprint, mode: pageContextMode, sessionId: existingSession || '' }
+      : null;
     let tracedCommand = '';
 
     job.provider = provider;
@@ -2013,7 +2067,9 @@ function createChatModule(httpServer, io, userConfig = {}) {
       turn_id: chatId,
       provider,
       requested_model: model || '',
-      prompt_chars: String(prompt || '').length,
+      prompt_chars: String(providerPrompt || '').length,
+      page_context_mode: pageContextMode,
+      page_context_chars: pageContext?.chars || 0,
       has_system_prompt: hasSystemPrompt,
       system_prompt_via_file: provider === 'claude' && hasSystemPrompt,
       verbose: verboseEnabled,
@@ -2060,7 +2116,7 @@ function createChatModule(httpServer, io, userConfig = {}) {
       }
       const m = model || getProviderModel(settings, 'claude');
       if (m) args.push('--model', m);
-      stdinData = prompt;
+      stdinData = providerPrompt;
 
     } else if (provider === 'ghcopilot') {
       cmd = 'gh';
@@ -2068,12 +2124,12 @@ function createChatModule(httpServer, io, userConfig = {}) {
       let fullPrompt;
       if (existingSession) {
         // Resuming — session already has role context, just send the message
-        fullPrompt = prompt;
+        fullPrompt = providerPrompt;
       } else if (hasSystemPrompt) {
         // First message — embed compact role context (no --system-prompt flag)
-        fullPrompt = buildCompactRolePrompt(prompt, normalizedSystemPrompt, agentInfo?.name || 'Assistant');
+        fullPrompt = buildCompactRolePrompt(providerPrompt, normalizedSystemPrompt, agentInfo?.name || 'Assistant');
       } else {
-        fullPrompt = prompt;
+        fullPrompt = providerPrompt;
       }
       // --output-format and -s MUST come before -p; newlines in the prompt
       // break Windows argument parsing if flags follow the prompt text.
@@ -2119,10 +2175,10 @@ function createChatModule(httpServer, io, userConfig = {}) {
       if (effort) args.push('-c', `model_reasoning_effort=${effort}`);
       args.push('-');
       stdinData = existingSession
-        ? buildOperationalFollowupPrompt(prompt)
+        ? buildOperationalFollowupPrompt(providerPrompt)
         : !hasSystemPrompt
-            ? prompt
-            : buildCompactRolePrompt(prompt, normalizedSystemPrompt, agentInfo?.name || 'Assistant');
+            ? providerPrompt
+            : buildCompactRolePrompt(providerPrompt, normalizedSystemPrompt, agentInfo?.name || 'Assistant');
 
     } else if (provider === 'cursor') {
       const cursorSpec = getCursorAgentSpec();
@@ -2172,10 +2228,10 @@ function createChatModule(httpServer, io, userConfig = {}) {
       if (m) args.push('--model', m);
       args.push('--workspace', workingDirectory);
       stdinData = existingSession
-        ? buildOperationalFollowupPrompt(prompt)
+        ? buildOperationalFollowupPrompt(providerPrompt)
         : !hasSystemPrompt
-            ? prompt
-            : buildCompactRolePrompt(prompt, normalizedSystemPrompt, agentInfo?.name || 'Assistant');
+            ? providerPrompt
+            : buildCompactRolePrompt(providerPrompt, normalizedSystemPrompt, agentInfo?.name || 'Assistant');
 
     } else {
       emitProviderError(chatId, provider, `Unknown provider: ${provider}`, { kind: 'config', code: 'unknown_provider' });
@@ -2197,6 +2253,10 @@ function createChatModule(httpServer, io, userConfig = {}) {
         arg_count: Array.isArray(args) ? args.length : 0,
         child_pid: proc.pid || 0,
         model: model || getProviderModel(settings, provider),
+        resume: !!existingSession,
+        provider_input_chars: typeof stdinData === 'string'
+          ? stdinData.length
+          : String(Array.isArray(args) ? args[args.length - 1] || '' : '').length,
         cwd: spawnOpts.cwd || '',
         shell: !!spawnOpts.shell,
         windows_hide: !!spawnOpts.windowsHide,
@@ -2818,7 +2878,11 @@ function createChatModule(httpServer, io, userConfig = {}) {
     if (appContext) sysText += `\n\n${appContext}`;
     const computerAccessGuidance = buildComputerAccessGuidance(computerAccess);
     sysText += `\n\n${computerAccessGuidance}`;
-    if (data.page_context) sysText += `\n\nThe user is on this page: ${data.page_context}`;
+    // SN-430: the page rides in the message body only (below). It used to be
+    // appended here as well, which gave Claude the page twice; the compact role
+    // prompt for the other providers never kept it.
+    const pageContextText = typeof data.page_context === 'string' ? data.page_context : String(data.page_context || '');
+    const pageContextPart = pageContextText ? `Current note content:\n${pageContextText}` : '';
 
     const parts = [];
     // Put current message FIRST so it stays prominent in the prompt.
@@ -2870,8 +2934,8 @@ function createChatModule(httpServer, io, userConfig = {}) {
     // Every provider (incl. compact-role Codex/Copilot prompts) must see
     // this turn's Computer access state, so it rides in the message body too.
     parts.push('', computerAccessGuidance);
-    if (data.page_context) {
-      parts.push('', `Current note content:\n${data.page_context}`);
+    if (pageContextPart) {
+      parts.push('', pageContextPart);
     }
 
     jobs[chatId] = {
@@ -2941,6 +3005,11 @@ function createChatModule(httpServer, io, userConfig = {}) {
       scopeKey: activeScope.scopeKey,
       resumeTurnId: typeof data.resume_turn_id === 'string' ? data.resume_turn_id : '',
       transcriptPrompt,
+      pageContext: pageContextPart ? {
+        part: pageContextPart,
+        chars: pageContextText.length,
+        fingerprint: crypto.createHash('sha256').update(pageContextText).digest('hex'),
+      } : null,
       projectId: activeScope.project?.id || '',
       boundPort: companionApiTarget.port,
       computerAccess,

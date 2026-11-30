@@ -1,0 +1,904 @@
+{
+  "label": "sn430-before",
+  "startedAt": "2026-11-30T18:04:08.022Z",
+  "finishedAt": "2026-11-30T18:06:07.969Z",
+  "gitHead": "aa4f967",
+  "gitDirty": false,
+  "baseUrl": "http://localhost:54942",
+  "serverMode": "next dev (worktree, isolated vault/runtime)",
+  "provider": "codex",
+  "model": "gpt-6.2-sol",
+  "effort": "high",
+  "prompt": "In two sentences, what is this page about?",
+  "followUpPrompt": "Name one more practical detail from this page in one sentence.",
+  "runsPerScenario": 5,
+  "warmupPerScenario": 1,
+  "scenarios": [
+    {
+      "id": "long-page",
+      "pageChars": 20583,
+      "resume": false
+    },
+    {
+      "id": "long-page-resume",
+      "pageChars": 20583,
+      "resume": true
+    }
+  ],
+  "copiedSettings": [
+    "chat-settings.json",
+    "agent-settings.json",
+    "provider-catalog.json"
+  ],
+  "runtimeDir": "C:\\Users\\soods\\AppData\\Local\\Temp\\sn-429-bench-eiag53\\runtime",
+  "summary": {
+    "long-page": {
+      "n": 5,
+      "failed": 0,
+      "timingSource": "client_trace",
+      "pageContextModes": "(not reported)",
+      "sendToFirstModelOutputMs": {
+        "p50": 5763,
+        "p90": 6737,
+        "n": 5
+      },
+      "sendToFirstReplyTextMs": {
+        "p50": 5791,
+        "p90": 6759,
+        "n": 5
+      },
+      "sendToDoneMs": {
+        "p50": 5923,
+        "p90": 6863,
+        "n": 5
+      },
+      "sendToStatusMs": {
+        "p50": 345,
+        "p90": 368,
+        "n": 5
+      },
+      "sendToTurnCreatedMs": {
+        "p50": 163,
+        "p90": 179,
+        "n": 5
+      },
+      "sendToProviderSpawnMs": {
+        "p50": 345,
+        "p90": 368,
+        "n": 5
+      },
+      "lastModelOutputToDoneMs": {
+        "p50": 101,
+        "p90": 132,
+        "n": 5
+      },
+      "completionEventToDoneMs": {
+        "p50": 1,
+        "p90": 1,
+        "n": 5
+      },
+      "providerExitToDoneMs": {
+        "p50": -806,
+        "p90": -772,
+        "n": 5
+      },
+      "doneEmitToRenderMs": {
+        "p50": 26,
+        "p90": 50,
+        "n": 5
+      },
+      "promptChars": {
+        "p50": 34646,
+        "p90": 34646,
+        "n": 5
+      }
+    },
+    "long-page-resume": {
+      "n": 5,
+      "failed": 0,
+      "timingSource": "client_trace",
+      "pageContextModes": "(not reported)",
+      "sendToFirstModelOutputMs": {
+        "p50": 4959,
+        "p90": 7746,
+        "n": 5
+      },
+      "sendToFirstReplyTextMs": {
+        "p50": 4988,
+        "p90": 7772,
+        "n": 5
+      },
+      "sendToDoneMs": {
+        "p50": 5152,
+        "p90": 7863,
+        "n": 5
+      },
+      "sendToStatusMs": {
+        "p50": 843,
+        "p90": 993,
+        "n": 5
+      },
+      "sendToTurnCreatedMs": {
+        "p50": 127,
+        "p90": 315,
+        "n": 5
+      },
+      "sendToProviderSpawnMs": {
+        "p50": 843,
+        "p90": 993,
+        "n": 5
+      },
+      "lastModelOutputToDoneMs": {
+        "p50": 88,
+        "p90": 161,
+        "n": 5
+      },
+      "completionEventToDoneMs": {
+        "p50": 1,
+        "p90": 1,
+        "n": 5
+      },
+      "providerExitToDoneMs": {
+        "p50": -781,
+        "p90": -702,
+        "n": 5
+      },
+      "doneEmitToRenderMs": {
+        "p50": 29,
+        "p90": 41,
+        "n": 5
+      },
+      "promptChars": {
+        "p50": 34820,
+        "p90": 34820,
+        "n": 5
+      }
+    }
+  },
+  "samples": [
+    {
+      "turnId": "41da1b7f-5d46-4b88-a569-702290b21c38",
+      "pagePath": "Latency Bench/Pages/long-page-sn430-before-0-1796061851542.html",
+      "replyChars": 347,
+      "anomalyShot": null,
+      "observerRaw": {
+        "sendAt": 1796061880019,
+        "firstTextAt": 1796061889516,
+        "doneAt": 1796061889592,
+        "statusAt": 1796061884005,
+        "statusText": "Working…",
+        "sawStop": true
+      },
+      "observer": {
+        "statusMs": 3986,
+        "statusText": "Working…",
+        "firstTextMs": 9497,
+        "doneMs": 9573,
+        "firstModelOutputMs": 9476
+      },
+      "trace": {
+        "resumed": false,
+        "promptChars": 34646,
+        "providerInputChars": null,
+        "pageContextChars": 21177,
+        "pageContextMode": "",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "turnCreated": 1796061883775,
+        "providerSpawned": 1796061883985,
+        "firstModelEvent": 1796061889495,
+        "firstToken": 1796061889495,
+        "firstStatusEvent": 1796061883985,
+        "lastModelEvent": 1796061889495,
+        "providerCompletion": 1796061889574,
+        "doneEmitted": 1796061889574,
+        "doneStatus": "completed",
+        "providerExit": 1796061890293,
+        "providerClosed": 1796061890294,
+        "clientSend": 1796061880020,
+        "clientFirstText": 1796061889517,
+        "clientDone": 1796061889596
+      },
+      "scenario": "long-page",
+      "warmup": true,
+      "run": 0,
+      "metrics": {
+        "source": "client_trace",
+        "sendToFirstModelOutputMs": 9475,
+        "sendToFirstReplyTextMs": 9497,
+        "sendToDoneMs": 9576,
+        "sendToStatusMs": 3965,
+        "sendToTurnCreatedMs": 3755,
+        "sendToProviderSpawnMs": 3965,
+        "lastModelOutputToDoneMs": 79,
+        "completionEventToDoneMs": 0,
+        "providerExitToDoneMs": -719,
+        "doneEmitToRenderMs": 22,
+        "clientVsObserverSendSkewMs": 1,
+        "promptChars": 34646
+      }
+    },
+    {
+      "turnId": "8587ede0-a1c7-475f-a101-012912c8742a",
+      "pagePath": "Latency Bench/Pages/long-page-sn430-before-1-1796061889603.html",
+      "replyChars": 319,
+      "anomalyShot": null,
+      "observerRaw": {
+        "sendAt": 1796061891583,
+        "firstTextAt": 1796061898340,
+        "doneAt": 1796061898444,
+        "statusAt": 1796061891965,
+        "statusText": "Working…",
+        "sawStop": true
+      },
+      "observer": {
+        "statusMs": 382,
+        "statusText": "Working…",
+        "firstTextMs": 6757,
+        "doneMs": 6861,
+        "firstModelOutputMs": 6737
+      },
+      "trace": {
+        "resumed": false,
+        "promptChars": 34646,
+        "providerInputChars": null,
+        "pageContextChars": 21177,
+        "pageContextMode": "",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "turnCreated": 1796061891740,
+        "providerSpawned": 1796061891940,
+        "firstModelEvent": 1796061898320,
+        "firstToken": 1796061898320,
+        "firstStatusEvent": 1796061891940,
+        "lastModelEvent": 1796061898320,
+        "providerCompletion": 1796061898420,
+        "doneEmitted": 1796061898421,
+        "doneStatus": "completed",
+        "providerExit": 1796061899227,
+        "providerClosed": 1796061899228,
+        "clientSend": 1796061891583,
+        "clientFirstText": 1796061898342,
+        "clientDone": 1796061898446
+      },
+      "scenario": "long-page",
+      "warmup": false,
+      "run": 1,
+      "metrics": {
+        "source": "client_trace",
+        "sendToFirstModelOutputMs": 6737,
+        "sendToFirstReplyTextMs": 6759,
+        "sendToDoneMs": 6863,
+        "sendToStatusMs": 357,
+        "sendToTurnCreatedMs": 157,
+        "sendToProviderSpawnMs": 357,
+        "lastModelOutputToDoneMs": 101,
+        "completionEventToDoneMs": 1,
+        "providerExitToDoneMs": -806,
+        "doneEmitToRenderMs": 25,
+        "clientVsObserverSendSkewMs": 0,
+        "promptChars": 34646
+      }
+    },
+    {
+      "turnId": "b7ad6706-8ed9-49f1-baa6-96d140fe0536",
+      "pagePath": "Latency Bench/Pages/long-page-sn430-before-2-1796061898451.html",
+      "replyChars": 324,
+      "anomalyShot": null,
+      "observerRaw": {
+        "sendAt": 1796061899540,
+        "firstTextAt": 1796061905450,
+        "doneAt": 1796061905541,
+        "statusAt": 1796061899894,
+        "statusText": "Working…",
+        "sawStop": true
+      },
+      "observer": {
+        "statusMs": 354,
+        "statusText": "Working…",
+        "firstTextMs": 5910,
+        "doneMs": 6001,
+        "firstModelOutputMs": 5888
+      },
+      "trace": {
+        "resumed": false,
+        "promptChars": 34646,
+        "providerInputChars": null,
+        "pageContextChars": 21177,
+        "pageContextMode": "",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "turnCreated": 1796061899701,
+        "providerSpawned": 1796061899877,
+        "firstModelEvent": 1796061905428,
+        "firstToken": 1796061905428,
+        "firstStatusEvent": 1796061899878,
+        "lastModelEvent": 1796061905428,
+        "providerCompletion": 1796061905516,
+        "doneEmitted": 1796061905517,
+        "doneStatus": "completed",
+        "providerExit": 1796061906327,
+        "providerClosed": 1796061906328,
+        "clientSend": 1796061899540,
+        "clientFirstText": 1796061905452,
+        "clientDone": 1796061905543
+      },
+      "scenario": "long-page",
+      "warmup": false,
+      "run": 2,
+      "metrics": {
+        "source": "client_trace",
+        "sendToFirstModelOutputMs": 5888,
+        "sendToFirstReplyTextMs": 5912,
+        "sendToDoneMs": 6003,
+        "sendToStatusMs": 338,
+        "sendToTurnCreatedMs": 161,
+        "sendToProviderSpawnMs": 337,
+        "lastModelOutputToDoneMs": 89,
+        "completionEventToDoneMs": 1,
+        "providerExitToDoneMs": -810,
+        "doneEmitToRenderMs": 26,
+        "clientVsObserverSendSkewMs": 0,
+        "promptChars": 34646
+      }
+    },
+    {
+      "turnId": "6162e1fb-b491-495e-a42b-ffed6a762f90",
+      "pagePath": "Latency Bench/Pages/long-page-sn430-before-3-1796061905548.html",
+      "replyChars": 323,
+      "anomalyShot": null,
+      "observerRaw": {
+        "sendAt": 1796061906557,
+        "firstTextAt": 1796061912104,
+        "doneAt": 1796061912249,
+        "statusAt": 1796061906946,
+        "statusText": "Working…",
+        "sawStop": true
+      },
+      "observer": {
+        "statusMs": 389,
+        "statusText": "Working…",
+        "firstTextMs": 5547,
+        "doneMs": 5692,
+        "firstModelOutputMs": 5531
+      },
+      "trace": {
+        "resumed": false,
+        "promptChars": 34646,
+        "providerInputChars": null,
+        "pageContextChars": 21177,
+        "pageContextMode": "",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "turnCreated": 1796061906736,
+        "providerSpawned": 1796061906925,
+        "firstModelEvent": 1796061912088,
+        "firstToken": 1796061912088,
+        "firstStatusEvent": 1796061906925,
+        "lastModelEvent": 1796061912088,
+        "providerCompletion": 1796061912201,
+        "doneEmitted": 1796061912202,
+        "doneStatus": "completed",
+        "providerExit": 1796061913030,
+        "providerClosed": 1796061913033,
+        "clientSend": 1796061906557,
+        "clientFirstText": 1796061912106,
+        "clientDone": 1796061912252
+      },
+      "scenario": "long-page",
+      "warmup": false,
+      "run": 3,
+      "metrics": {
+        "source": "client_trace",
+        "sendToFirstModelOutputMs": 5531,
+        "sendToFirstReplyTextMs": 5549,
+        "sendToDoneMs": 5695,
+        "sendToStatusMs": 368,
+        "sendToTurnCreatedMs": 179,
+        "sendToProviderSpawnMs": 368,
+        "lastModelOutputToDoneMs": 114,
+        "completionEventToDoneMs": 1,
+        "providerExitToDoneMs": -828,
+        "doneEmitToRenderMs": 50,
+        "clientVsObserverSendSkewMs": 0,
+        "promptChars": 34646
+      }
+    },
+    {
+      "turnId": "dc9dd6f7-f8d5-4c9d-9ca2-50b88963f1fd",
+      "pagePath": "Latency Bench/Pages/long-page-sn430-before-4-1796061912257.html",
+      "replyChars": 361,
+      "anomalyShot": null,
+      "observerRaw": {
+        "sendAt": 1796061913273,
+        "firstTextAt": 1796061919062,
+        "doneAt": 1796061919194,
+        "statusAt": 1796061913640,
+        "statusText": "Working…",
+        "sawStop": true
+      },
+      "observer": {
+        "statusMs": 367,
+        "statusText": "Working…",
+        "firstTextMs": 5789,
+        "doneMs": 5921,
+        "firstModelOutputMs": 5763
+      },
+      "trace": {
+        "resumed": false,
+        "promptChars": 34646,
+        "providerInputChars": null,
+        "pageContextChars": 21177,
+        "pageContextMode": "",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "turnCreated": 1796061913436,
+        "providerSpawned": 1796061913618,
+        "firstModelEvent": 1796061919036,
+        "firstToken": 1796061919036,
+        "firstStatusEvent": 1796061913618,
+        "lastModelEvent": 1796061919036,
+        "providerCompletion": 1796061919168,
+        "doneEmitted": 1796061919168,
+        "doneStatus": "completed",
+        "providerExit": 1796061919940,
+        "providerClosed": 1796061919941,
+        "clientSend": 1796061913273,
+        "clientFirstText": 1796061919064,
+        "clientDone": 1796061919196
+      },
+      "scenario": "long-page",
+      "warmup": false,
+      "run": 4,
+      "metrics": {
+        "source": "client_trace",
+        "sendToFirstModelOutputMs": 5763,
+        "sendToFirstReplyTextMs": 5791,
+        "sendToDoneMs": 5923,
+        "sendToStatusMs": 345,
+        "sendToTurnCreatedMs": 163,
+        "sendToProviderSpawnMs": 345,
+        "lastModelOutputToDoneMs": 132,
+        "completionEventToDoneMs": 0,
+        "providerExitToDoneMs": -772,
+        "doneEmitToRenderMs": 28,
+        "clientVsObserverSendSkewMs": 0,
+        "promptChars": 34646
+      }
+    },
+    {
+      "turnId": "0bcea735-765a-4721-8c20-bf98975ee43a",
+      "pagePath": "Latency Bench/Pages/long-page-sn430-before-5-1796061919201.html",
+      "replyChars": 338,
+      "anomalyShot": null,
+      "observerRaw": {
+        "sendAt": 1796061920317,
+        "firstTextAt": 1796061925511,
+        "doneAt": 1796061925608,
+        "statusAt": 1796061920675,
+        "statusText": "Working…",
+        "sawStop": true
+      },
+      "observer": {
+        "statusMs": 358,
+        "statusText": "Working…",
+        "firstTextMs": 5194,
+        "doneMs": 5291,
+        "firstModelOutputMs": 5175
+      },
+      "trace": {
+        "resumed": false,
+        "promptChars": 34646,
+        "providerInputChars": null,
+        "pageContextChars": 21177,
+        "pageContextMode": "",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "turnCreated": 1796061920482,
+        "providerSpawned": 1796061920656,
+        "firstModelEvent": 1796061925492,
+        "firstToken": 1796061925492,
+        "firstStatusEvent": 1796061920656,
+        "lastModelEvent": 1796061925492,
+        "providerCompletion": 1796061925586,
+        "doneEmitted": 1796061925587,
+        "doneStatus": "completed",
+        "providerExit": 1796061926386,
+        "providerClosed": 1796061926387,
+        "clientSend": 1796061920317,
+        "clientFirstText": 1796061925513,
+        "clientDone": 1796061925610
+      },
+      "scenario": "long-page",
+      "warmup": false,
+      "run": 5,
+      "metrics": {
+        "source": "client_trace",
+        "sendToFirstModelOutputMs": 5175,
+        "sendToFirstReplyTextMs": 5196,
+        "sendToDoneMs": 5293,
+        "sendToStatusMs": 339,
+        "sendToTurnCreatedMs": 165,
+        "sendToProviderSpawnMs": 339,
+        "lastModelOutputToDoneMs": 95,
+        "completionEventToDoneMs": 1,
+        "providerExitToDoneMs": -799,
+        "doneEmitToRenderMs": 23,
+        "clientVsObserverSendSkewMs": 0,
+        "promptChars": 34646
+      }
+    },
+    {
+      "turnId": "fb34df0b-0fd9-427f-8eac-04cf6c80a281",
+      "pagePath": "Latency Bench/Pages/long-page-resume-sn430-before-0-1796061925615.html",
+      "replyChars": 317,
+      "anomalyShot": null,
+      "observerRaw": {
+        "sendAt": 1796061926638,
+        "firstTextAt": 1796061935158,
+        "doneAt": 1796061935255,
+        "statusAt": 1796061926993,
+        "statusText": "Working…",
+        "sawStop": true
+      },
+      "observer": {
+        "statusMs": 355,
+        "statusText": "Working…",
+        "firstTextMs": 8520,
+        "doneMs": 8617,
+        "firstModelOutputMs": 8501
+      },
+      "trace": {
+        "resumed": false,
+        "promptChars": 34800,
+        "providerInputChars": null,
+        "pageContextChars": 21177,
+        "pageContextMode": "",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "turnCreated": 1796061926809,
+        "providerSpawned": 1796061926971,
+        "firstModelEvent": 1796061935139,
+        "firstToken": 1796061935139,
+        "firstStatusEvent": 1796061926972,
+        "lastModelEvent": 1796061935139,
+        "providerCompletion": 1796061935231,
+        "doneEmitted": 1796061935231,
+        "doneStatus": "completed",
+        "providerExit": 1796061936137,
+        "providerClosed": 1796061936138,
+        "clientSend": 1796061926638,
+        "clientFirstText": 1796061935160,
+        "clientDone": 1796061935256
+      },
+      "scenario": "long-page-resume",
+      "warmup": true,
+      "run": 0,
+      "metrics": {
+        "source": "client_trace",
+        "sendToFirstModelOutputMs": 8501,
+        "sendToFirstReplyTextMs": 8522,
+        "sendToDoneMs": 8618,
+        "sendToStatusMs": 334,
+        "sendToTurnCreatedMs": 171,
+        "sendToProviderSpawnMs": 333,
+        "lastModelOutputToDoneMs": 92,
+        "completionEventToDoneMs": 0,
+        "providerExitToDoneMs": -906,
+        "doneEmitToRenderMs": 25,
+        "clientVsObserverSendSkewMs": 0,
+        "promptChars": 34800
+      }
+    },
+    {
+      "turnId": "aa1ef6bf-e812-4e9c-adab-956b1e1d6306",
+      "pagePath": "Latency Bench/Pages/long-page-resume-sn430-before-0-1796061925615.html",
+      "replyChars": 108,
+      "anomalyShot": null,
+      "observerRaw": {
+        "sendAt": 1796061935338,
+        "firstTextAt": 1796061935359,
+        "doneAt": 1796061940487,
+        "statusAt": 1796061936348,
+        "statusText": "Working…",
+        "sawStop": true
+      },
+      "observer": {
+        "statusMs": 1010,
+        "statusText": "Working…",
+        "firstTextMs": 21,
+        "doneMs": 5149,
+        "firstModelOutputMs": 4959
+      },
+      "trace": {
+        "resumed": false,
+        "promptChars": 34820,
+        "providerInputChars": null,
+        "pageContextChars": 21177,
+        "pageContextMode": "",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "turnCreated": 1796061935653,
+        "providerSpawned": 1796061936331,
+        "firstModelEvent": 1796061940297,
+        "firstToken": 1796061940297,
+        "firstStatusEvent": 1796061936331,
+        "lastModelEvent": 1796061940297,
+        "providerCompletion": 1796061940457,
+        "doneEmitted": 1796061940458,
+        "doneStatus": "completed",
+        "providerExit": 1796061941218,
+        "providerClosed": 1796061941218,
+        "clientSend": 1796061935338,
+        "clientFirstText": 1796061940326,
+        "clientDone": 1796061940490
+      },
+      "scenario": "long-page-resume",
+      "warmup": false,
+      "run": 1,
+      "metrics": {
+        "source": "client_trace",
+        "sendToFirstModelOutputMs": 4959,
+        "sendToFirstReplyTextMs": 4988,
+        "sendToDoneMs": 5152,
+        "sendToStatusMs": 993,
+        "sendToTurnCreatedMs": 315,
+        "sendToProviderSpawnMs": 993,
+        "lastModelOutputToDoneMs": 161,
+        "completionEventToDoneMs": 1,
+        "providerExitToDoneMs": -760,
+        "doneEmitToRenderMs": 32,
+        "clientVsObserverSendSkewMs": 0,
+        "promptChars": 34820
+      }
+    },
+    {
+      "turnId": "73aad548-85f4-4bb7-b3b1-d935b4cccded",
+      "pagePath": "Latency Bench/Pages/long-page-resume-sn430-before-0-1796061925615.html",
+      "replyChars": 105,
+      "anomalyShot": null,
+      "observerRaw": {
+        "sendAt": 1796061940548,
+        "firstTextAt": 1796061940570,
+        "doneAt": 1796061945271,
+        "statusAt": 1796061941402,
+        "statusText": "Working…",
+        "sawStop": true
+      },
+      "observer": {
+        "statusMs": 854,
+        "statusText": "Working…",
+        "firstTextMs": 22,
+        "doneMs": 4723,
+        "firstModelOutputMs": 4603
+      },
+      "trace": {
+        "resumed": false,
+        "promptChars": 34820,
+        "providerInputChars": null,
+        "pageContextChars": 21177,
+        "pageContextMode": "",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "turnCreated": 1796061940675,
+        "providerSpawned": 1796061941382,
+        "firstModelEvent": 1796061945151,
+        "firstToken": 1796061945151,
+        "firstStatusEvent": 1796061941382,
+        "lastModelEvent": 1796061945151,
+        "providerCompletion": 1796061945247,
+        "doneEmitted": 1796061945248,
+        "doneStatus": "completed",
+        "providerExit": 1796061946097,
+        "providerClosed": 1796061946097,
+        "clientSend": 1796061940548,
+        "clientFirstText": 1796061945174,
+        "clientDone": 1796061945273
+      },
+      "scenario": "long-page-resume",
+      "warmup": false,
+      "run": 2,
+      "metrics": {
+        "source": "client_trace",
+        "sendToFirstModelOutputMs": 4603,
+        "sendToFirstReplyTextMs": 4626,
+        "sendToDoneMs": 4725,
+        "sendToStatusMs": 834,
+        "sendToTurnCreatedMs": 127,
+        "sendToProviderSpawnMs": 834,
+        "lastModelOutputToDoneMs": 97,
+        "completionEventToDoneMs": 1,
+        "providerExitToDoneMs": -849,
+        "doneEmitToRenderMs": 25,
+        "clientVsObserverSendSkewMs": 0,
+        "promptChars": 34820
+      }
+    },
+    {
+      "turnId": "76312fe8-fed5-4578-97a3-e625667c85a3",
+      "pagePath": "Latency Bench/Pages/long-page-resume-sn430-before-0-1796061925615.html",
+      "replyChars": 101,
+      "anomalyShot": null,
+      "observerRaw": {
+        "sendAt": 1796061945352,
+        "firstTextAt": 1796061945374,
+        "doneAt": 1796061951659,
+        "statusAt": 1796061946282,
+        "statusText": "Working…",
+        "sawStop": true
+      },
+      "observer": {
+        "statusMs": 930,
+        "statusText": "Working…",
+        "firstTextMs": 22,
+        "doneMs": 6307,
+        "firstModelOutputMs": 6264
+      },
+      "trace": {
+        "resumed": false,
+        "promptChars": 34820,
+        "providerInputChars": null,
+        "pageContextChars": 21177,
+        "pageContextMode": "",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "turnCreated": 1796061945480,
+        "providerSpawned": 1796061946263,
+        "firstModelEvent": 1796061951616,
+        "firstToken": 1796061951616,
+        "firstStatusEvent": 1796061946263,
+        "lastModelEvent": 1796061951616,
+        "providerCompletion": 1796061951618,
+        "doneEmitted": 1796061951619,
+        "doneStatus": "completed",
+        "providerExit": 1796061952321,
+        "providerClosed": 1796061952322,
+        "clientSend": 1796061945353,
+        "clientFirstText": 1796061951659,
+        "clientDone": 1796061951660
+      },
+      "scenario": "long-page-resume",
+      "warmup": false,
+      "run": 3,
+      "metrics": {
+        "source": "client_trace",
+        "sendToFirstModelOutputMs": 6263,
+        "sendToFirstReplyTextMs": 6306,
+        "sendToDoneMs": 6307,
+        "sendToStatusMs": 910,
+        "sendToTurnCreatedMs": 127,
+        "sendToProviderSpawnMs": 910,
+        "lastModelOutputToDoneMs": 3,
+        "completionEventToDoneMs": 1,
+        "providerExitToDoneMs": -702,
+        "doneEmitToRenderMs": 41,
+        "clientVsObserverSendSkewMs": 1,
+        "promptChars": 34820
+      }
+    },
+    {
+      "turnId": "4df0e741-1286-4d9d-9d21-4db36975f1d1",
+      "pagePath": "Latency Bench/Pages/long-page-resume-sn430-before-0-1796061925615.html",
+      "replyChars": 101,
+      "anomalyShot": null,
+      "observerRaw": {
+        "sendAt": 1796061951717,
+        "firstTextAt": 1796061951738,
+        "doneAt": 1796061956714,
+        "statusAt": 1796061952521,
+        "statusText": "Working…",
+        "sawStop": true
+      },
+      "observer": {
+        "statusMs": 804,
+        "statusText": "Working…",
+        "firstTextMs": 21,
+        "doneMs": 4997,
+        "firstModelOutputMs": 4891
+      },
+      "trace": {
+        "resumed": false,
+        "promptChars": 34820,
+        "providerInputChars": null,
+        "pageContextChars": 21177,
+        "pageContextMode": "",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "turnCreated": 1796061951895,
+        "providerSpawned": 1796061952499,
+        "firstModelEvent": 1796061956608,
+        "firstToken": 1796061956608,
+        "firstStatusEvent": 1796061952500,
+        "lastModelEvent": 1796061956608,
+        "providerCompletion": 1796061956690,
+        "doneEmitted": 1796061956690,
+        "doneStatus": "completed",
+        "providerExit": 1796061957471,
+        "providerClosed": 1796061957472,
+        "clientSend": 1796061951717,
+        "clientFirstText": 1796061956634,
+        "clientDone": 1796061956717
+      },
+      "scenario": "long-page-resume",
+      "warmup": false,
+      "run": 4,
+      "metrics": {
+        "source": "client_trace",
+        "sendToFirstModelOutputMs": 4891,
+        "sendToFirstReplyTextMs": 4917,
+        "sendToDoneMs": 5000,
+        "sendToStatusMs": 783,
+        "sendToTurnCreatedMs": 178,
+        "sendToProviderSpawnMs": 782,
+        "lastModelOutputToDoneMs": 82,
+        "completionEventToDoneMs": 0,
+        "providerExitToDoneMs": -781,
+        "doneEmitToRenderMs": 27,
+        "clientVsObserverSendSkewMs": 0,
+        "promptChars": 34820
+      }
+    },
+    {
+      "turnId": "aa259449-b35e-4b17-a74b-9f51735569fe",
+      "pagePath": "Latency Bench/Pages/long-page-resume-sn430-before-0-1796061925615.html",
+      "replyChars": 106,
+      "anomalyShot": null,
+      "observerRaw": {
+        "sendAt": 1796061956799,
+        "firstTextAt": 1796061956820,
+        "doneAt": 1796061964660,
+        "statusAt": 1796061957661,
+        "statusText": "Working…",
+        "sawStop": true
+      },
+      "observer": {
+        "statusMs": 862,
+        "statusText": "Working…",
+        "firstTextMs": 21,
+        "doneMs": 7861,
+        "firstModelOutputMs": 7746
+      },
+      "trace": {
+        "resumed": false,
+        "promptChars": 34820,
+        "providerInputChars": null,
+        "pageContextChars": 21177,
+        "pageContextMode": "",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "turnCreated": 1796061956923,
+        "providerSpawned": 1796061957642,
+        "firstModelEvent": 1796061964545,
+        "firstToken": 1796061964545,
+        "firstStatusEvent": 1796061957642,
+        "lastModelEvent": 1796061964545,
+        "providerCompletion": 1796061964633,
+        "doneEmitted": 1796061964633,
+        "doneStatus": "completed",
+        "providerExit": 1796061965450,
+        "providerClosed": 1796061965451,
+        "clientSend": 1796061956799,
+        "clientFirstText": 1796061964571,
+        "clientDone": 1796061964662
+      },
+      "scenario": "long-page-resume",
+      "warmup": false,
+      "run": 5,
+      "metrics": {
+        "source": "client_trace",
+        "sendToFirstModelOutputMs": 7746,
+        "sendToFirstReplyTextMs": 7772,
+        "sendToDoneMs": 7863,
+        "sendToStatusMs": 843,
+        "sendToTurnCreatedMs": 124,
+        "sendToProviderSpawnMs": 843,
+        "lastModelOutputToDoneMs": 88,
+        "completionEventToDoneMs": 0,
+        "providerExitToDoneMs": -817,
+        "doneEmitToRenderMs": 29,
+        "clientVsObserverSendSkewMs": 0,
+        "promptChars": 34820
+      }
+    }
+  ]
+}
