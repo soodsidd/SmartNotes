@@ -552,6 +552,18 @@ export async function readNotebookCellForRun(input: { path: string; index?: numb
   };
 }
 
+/**
+ * SN-432: resolve a cell selector for a Companion view reveal (`page_reveal`).
+ * Read-only; returns both the index and the stable id so the browser can match
+ * the live Lab model by id and fall back to the index.
+ */
+export async function resolveNotebookCellForReveal(input: { path: string; index?: number; cellId?: string }) {
+  const { page, notebook } = await readNotebookDocument(input.path);
+  const cells = cellsOf(notebook);
+  const index = resolveCellSelector(cells, { index: input.index, cellId: input.cellId }, { required: true }) as number;
+  return { path: page.path, index, cellId: normalizeCellId(cells[index].id), cellCount: cells.length };
+}
+
 export const __testInternals = {
   normalizeSource,
   serializeOutputs,

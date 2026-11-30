@@ -36,6 +36,7 @@ import {
 } from "@/lib/jupyter-focus";
 import type { JupyterCellRunPayload } from "@/server/jupyter/cell-run";
 import type { DeepWorkFollowRequest, DeepWorkFollowTarget } from "@/lib/deep-work-follow";
+import { COMPANION_REVEAL_PAGE_NOTEBOOK, companionRevealResultFromFollow, type CompanionRevealResult } from "@/lib/companion-reveal";
 import { countRunningCompanionCommands, type CompanionCommandEntry } from "@/lib/companion-command-activity";
 import { CompanionCommandPanel } from "@/components/companion-command-panel";
 import {
@@ -140,6 +141,13 @@ export interface JupyterNotebookViewProps {
   externalConflict?: string | null;
   /** SN-400: Follow Companion — open this file/cell in the running Lab frame (bump nonce). */
   externalFollow?: DeepWorkFollowRequest | null;
+  /**
+   * SN-432: Companion page_reveal — select and scroll to a cell of this page's
+   * notebook in the already-mounted Lab frame (never a remount). The outcome is
+   * reported once through onRevealResult; the shell owns the overall timeout.
+   */
+  externalReveal?: { requestId: string; cellId: string | null; cellIndex: number | null } | null;
+  onRevealResult?: (requestId: string, result: CompanionRevealResult) => void;
   followCompanion?: boolean;
   onFollowCompanionChange?: (enabled: boolean) => void;
   /** SN-401: live shell commands Companion ran this session (read-only panel). */
@@ -264,6 +272,8 @@ export function JupyterNotebookView({
   externalRun,
   externalConflict,
   externalFollow,
+  externalReveal,
+  onRevealResult,
   followCompanion,
   onFollowCompanionChange,
   companionCommands,
@@ -468,6 +478,58 @@ export function JupyterNotebookView({
   React.useEffect(() => {
     if (!isActive || followCompanion === false) setFollowNotice(null);
   }, [followCompanion, isActive]);
+
+  // SN-432: Companion reveal. The bridge may still be attaching to a freshly
+  // launched Lab, so re-post the same requestId until it answers; the bridge
+  // queues follows, and only the first matching follow-result is reported.
+  const pendingRevealRef = React.useRef<{ requestId: string; cellId: string | null; cellIndex: number | null } | null>(null);
+  const onRevealResultRef = React.useRef(onRevealResult);
+  onRevealResultRef.current = onRevealResult;
+  const reportedRevealRef = React.useRef<string | null>(null);
+  const reportReveal = React.useCallback((requestId: string, result: CompanionRevealResult) => {
+    if (reportedRevealRef.current === requestId) return;
+    reportedRevealRef.current = requestId;
+    if (pendingRevealRef.current?.requestId === requestId) pendingRevealRef.current = null;
+    onRevealResultRef.current?.(requestId, result);
+  }, []);
+  React.useEffect(() => {
+    if (!externalReveal || reportedRevealRef.current === externalReveal.requestId) return;
+    if (workspace) {
+      reportReveal(externalReveal.requestId, {
+        ok: false,
+        code: "UNSUPPORTED_PAGE",
+        error: "This page is showing a Deep Work folder, not its own notebook, so the cell was not revealed.",
+      });
+      return;
+    }
+    if (state.phase === "error" || state.phase === "stopped") {
+      reportReveal(externalReveal.requestId, {
+        ok: false,
+        code: "JUPYTER_TIMEOUT",
+        error: state.phase === "error" ? `JupyterLab could not start: ${state.message}` : "JupyterLab is stopped for this page.",
+      });
+      return;
+    }
+    if (state.phase !== "ready" || !frameLoaded) return;
+    pendingRevealRef.current = externalReveal;
+    const post = () => {
+      if (pendingRevealRef.current?.requestId !== externalReveal.requestId) return;
+      iframeRef.current?.contentWindow?.postMessage({
+        source: JUPYTER_HOST_MESSAGE_SOURCE,
+        version: JUPYTER_FOCUS_MESSAGE_VERSION,
+        kind: "follow-companion",
+        path: COMPANION_REVEAL_PAGE_NOTEBOOK,
+        cellId: externalReveal.cellId,
+        cellIndex: externalReveal.cellIndex,
+        requestId: externalReveal.requestId,
+        guardTyping: true,
+        force: false,
+      }, window.location.origin);
+    };
+    post();
+    const timer = window.setInterval(post, 750);
+    return () => window.clearInterval(timer);
+  }, [externalReveal, frameLoaded, reportReveal, state, workspace]);
 
   const dismissInlineSurface = React.useCallback(() => {
     inlineRequestRef.current?.abort();
@@ -879,6 +941,14 @@ export function JupyterNotebookView({
         return;
       }
       if (event.data?.source === "smart-notes-jupyter-focus" && event.data?.kind === "follow-result") {
+        const pendingReveal = pendingRevealRef.current;
+        if (pendingReveal && typeof event.data.requestId === "string") {
+          // SN-432: a Companion reveal answer goes back to Companion, not into the follow notice.
+          if (event.data.requestId !== pendingReveal.requestId) return;
+          reportReveal(pendingReveal.requestId, companionRevealResultFromFollow(pagePath, { kind: "cell", cellId: pendingReveal.cellId, cellIndex: pendingReveal.cellIndex }, event.data));
+          return;
+        }
+        if (typeof event.data.requestId === "string") return;
         // SN-400: the frame followed Companion, or explained why not.
         if (!isActiveRef.current) return;
         const reason = typeof event.data.reason === "string" && event.data.reason ? event.data.reason.slice(0, 600) : null;
@@ -929,7 +999,7 @@ export function JupyterNotebookView({
     };
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [dismissInlineSurfaceFromPassiveEvent, focusAnchor, pagePath, runInlineAction, showSelectionActions, workspaceAccessMode]);
+  }, [dismissInlineSurfaceFromPassiveEvent, focusAnchor, pagePath, reportReveal, runInlineAction, showSelectionActions, workspaceAccessMode]);
 
   // SN-348: hiding a cached frame drops its inline surface and focus. Done in
   // cleanup (not the hidden branch's effect body) for the same ordering reason

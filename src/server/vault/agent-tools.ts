@@ -170,6 +170,23 @@ export const VAULT_TOOL_DEFINITIONS: VaultToolDefinition[] = [
     },
   },
   {
+    name: "page_reveal",
+    description:
+      "Show the owner where you are pointing (SN-432): scroll their Smart Notes view to a block in a rich-text page or a cell in a Jupyter notebook, briefly highlight it, and place the caret/active cell there. If the page is not open it is opened first (Jupyter waits for the JupyterLab frame). Navigation only — never edits content, never remounts an open notebook, and refuses with OWNER_TYPING while the owner is typing. Errors (PAGE_NOT_FOUND, BLOCK_NOT_FOUND, CELL_NOT_FOUND, NO_VISIBLE_VIEW, *_TIMEOUT) mean nothing was scrolled: say so instead of claiming you showed it.",
+    group: "companion",
+    action: "reveal",
+    parameters: {
+      path: { type: "string", required: true, description: "Vault-relative page path (from page_find, vault_tree, or the active page)." },
+      heading: { type: "string", description: "Rich-text: heading text to scroll to (exact match preferred, then contains)." },
+      text: { type: "string", description: "Rich-text: a short snippet copied from page_get body text; scrolls to the block containing it." },
+      blockIndex: { type: "number", description: "Rich-text: zero-based top-level block index." },
+      occurrence: { type: "number", description: "Rich-text: 1-based match to use when several blocks match (default 1)." },
+      cellId: { type: "string", description: "Jupyter: cell id from jupyter_notebook_context." },
+      cellIndex: { type: "number", description: "Jupyter: zero-based cell index (used when cellId is absent)." },
+      timeoutSeconds: { type: "number", description: "Optional wait budget for opening the page/notebook (default 20, max 60)." },
+    },
+  },
+  {
     name: "companion_image_put",
     description:
       "Display an image inline in the Companion sidebar (SN-370). Pass a web image URL to download it server-side, or base64 bytes of an image you generated. The bytes are validated (PNG/JPEG/GIF/WebP/SVG, ≤15 MB) and stored durably in the vault (the page's .assets folder when path is given, otherwise the hidden .companion-images folder), so the image survives reload. Returns { url, alt, markdown }: paste the returned markdown line (![alt](</vault/...>)) into your chat reply to show it. On failure the error explains why — tell the user instead of pasting a broken image.",
@@ -1122,6 +1139,7 @@ Workflows:
 - Recipes (SN-305): "run <name> here" → recipe_list with the active path → recipe_run { path, name } creates a child artifact (copying a linked template subtree); then fill it with page_write following the returned instructions. recipe_mark / notebook_instructions_set toggle page roles.
 - Math / LaTeX (text pages only): use $...$ for inline and $$...$$ for block equations (currency-safe rule, SN-274: Write money as plain $ ("$5 every 150 days", "$564.08") — a $ followed by a space or a closing $ followed by a digit is never math; no space inside the delimiters ($x^2$, not $ x^2 $); escape a literal $ that would otherwise pair as \\$) — server normalizes to Tiptap math nodes on page_write/page_create/page_append/page_prepend/page_edit/page_replace_section. Design pages (note_type=design) are raw HTML/CSS and are never math-normalized; use page_write/page_edit only (page_append/prepend/replace_section/page_render are rejected)
 - Chat math (SN-369): in replies use $x^2$ or \\(x^2\\) inline and $$...$$ (own lines) or \\[...\\] for display; same currency-safe rule; never leave a $$ unclosed or emit bare LaTeX like \\frac{a}{b} without delimiters (it shows as plain text)
+- Point at a location (SN-432): page_reveal { path, heading | text | blockIndex } for rich-text pages, or { path, cellId | cellIndex } for Jupyter pages, scrolls and highlights it in the owner's view (opening the page first if needed). Use it when the owner asks "show me"/"where", not on every edit; on an error nothing moved, so describe the location in words instead
 - Show an image in the sidebar (SN-370): companion_image_put with url (download) or dataBase64 (generated) + alt, then paste the returned markdown line into your reply; never paste remote hotlinks, blob:, or file:// URLs; on error tell the user what failed
 - Log form authoring: log_form_get → log_form_put; never edit .form.json or .log.json sidecars directly. log_form_get returns the validated form and rowCount, never an unbounded row dump; log_form_put validates the full script, projects fields, and preserves rows by stable field id.
 - Log surfaces: History is the human-readable reading surface; Table is the correction surface for editing/deleting rows. Named declarative views live in form.views and power stable live, JSON, and CSV links.

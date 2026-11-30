@@ -58,6 +58,7 @@ import { getAppTemplate, listAppTemplates, APP_TEMPLATE_CATALOG_VERSION } from "
 import { getAppInventoryEntry, listAppInventory } from "./app-inventory";
 import { queryAppTableForCompanion, saveAppManifest, seedOwnedAppTable } from "./app-runtime";
 import { deliverCompanionAppMessage } from "./companion-app-channel";
+import { revealCompanionTarget } from "./companion-reveal";
 import { deleteJobPosting, queryJobPostings, updateJobPosting } from "./job-inbox";
 import {
   readVaultPdfPage,
@@ -1993,6 +1994,10 @@ export async function executeVaultCommand(request: VaultCommandRequest): Promise
           ),
         };
       }
+      if (action === "reveal") {
+        // SN-432: navigation only — scroll the owner's view to a block or cell.
+        return { ok: true, group, action, data: await revealCompanionTarget(args) };
+      }
       if (action === "image_put") {
         // SN-370: durable image for inline display in the Companion sidebar.
         const image = await putCompanionImage({
@@ -2053,6 +2058,6 @@ export function listVaultCommands() {
     design: ["render"],
     paper: ["list", "create", "reference_add", "remove", "attach_pdf", "create_from_pdf"],
     app: ["template_list", "template_get", "inventory_list", "inventory_get", "query", "create", "update"],
-    companion: ["image_put", "page_image_read"],
+    companion: ["image_put", "page_image_read", "reveal"],
   };
 }

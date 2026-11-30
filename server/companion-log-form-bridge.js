@@ -220,6 +220,8 @@ const ALLOWED_TOOLS = new Set([
   "app_update",
   // SN-203 companion→app delivery tool (see note above).
   "app_send",
+  // SN-432 view reveal (navigation only) over the same socket channel.
+  "page_reveal",
   // SN-209 bounded Spreadsheet cell tools (POST /api/agent/vault). The editor
   // sandbox can only reach these write-capable vault tools through this bridge.
   "spreadsheet_list_sheets",

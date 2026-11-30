@@ -93,7 +93,14 @@ import {
   scrollEditorToAnchor,
   scrollEditorToPageToc,
   stripLegacyPageTocIfPresent,
+  PAGE_TOC_NODE_NAME,
 } from "@/lib/page-toc";
+import {
+  collectCompanionRevealBlocks,
+  resolveCompanionRevealBlock,
+  type CompanionRevealBlockTarget,
+  type CompanionRevealResult,
+} from "@/lib/companion-reveal";
 import { floatingTextBoxMenuActions, floatingTextBoxPosAtElement, pruneEmptyFloatingTextBoxes, selectionInFloatingTextBox } from "@/lib/floating-text-box";
 import { mainFlowNonTextWidth } from "@/lib/non-text-content-width";
 import { cn } from "@/lib/utils";
@@ -174,7 +181,14 @@ export interface RichTextEditorHandle {
   /** Editor scroll viewport (`.editor-scroll-area`) — used by Back to topic restore. */
   getScrollTop: () => number;
   setScrollTop: (scrollTop: number) => void;
+  /** Page path this editor instance is showing (SN-432 reveal readiness). */
+  getPagePath: () => string | null;
+  /** SN-432: scroll to a top-level block, flash it, and (when `focus`) place the caret there. Navigation only. */
+  revealBlock: (target: CompanionRevealBlockTarget, options: { focus: boolean }) => CompanionRevealResult;
 }
+
+const COMPANION_REVEAL_EXCLUDED_BLOCKS = new Set([PAGE_TOC_NODE_NAME]);
+const COMPANION_REVEAL_FLASH_MS = 1800;
 
 interface RichTextEditorProps {
   content: string;
@@ -2302,8 +2316,60 @@ export const RichTextEditor = React.forwardRef<RichTextEditorHandle, RichTextEdi
           scrollArea.scrollTop = Math.max(0, next);
           setScrollTop(scrollArea.scrollTop);
         },
+        getPagePath() {
+          return editor && !editor.isDestroyed ? pagePath ?? null : null;
+        },
+        revealBlock(target, options) {
+          if (!editor || editor.isDestroyed) {
+            return { ok: false, code: "EDITOR_TIMEOUT", error: "The page editor is not ready." };
+          }
+          const blocks = collectCompanionRevealBlocks(editor.state.doc, COMPANION_REVEAL_EXCLUDED_BLOCKS);
+          const resolved = resolveCompanionRevealBlock(blocks, target);
+          if (!resolved.ok) return resolved;
+          const { pos } = blocks[resolved.block.index];
+          const node = editor.view.nodeDOM(pos);
+          const element = node instanceof HTMLElement ? node : null;
+          const scrollArea = scrollAreaRef.current;
+          if (element && scrollArea) {
+            const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+            const areaRect = scrollArea.getBoundingClientRect();
+            const rect = element.getBoundingClientRect();
+            const top = scrollArea.scrollTop + (rect.top - areaRect.top);
+            // Land the block in the upper third so surrounding context stays visible.
+            scrollArea.scrollTo({ top: Math.max(0, top - scrollArea.clientHeight / 3), behavior: reduceMotion ? "auto" : "smooth" });
+            // The flash is an overlay in the scroll area, not a class on the
+            // ProseMirror node, so it never becomes a document mutation.
+            const flash = document.createElement("div");
+            flash.className = "companion-reveal-flash";
+            flash.setAttribute("aria-hidden", "true");
+            flash.dataset.testid = "companion-reveal-flash";
+            flash.style.top = `${top - 4}px`;
+            flash.style.left = `${scrollArea.scrollLeft + rect.left - areaRect.left - 6}px`;
+            flash.style.width = `${rect.width + 12}px`;
+            flash.style.height = `${rect.height + 8}px`;
+            scrollArea.querySelectorAll(".companion-reveal-flash").forEach((previous) => previous.remove());
+            scrollArea.appendChild(flash);
+            window.setTimeout(() => flash.remove(), COMPANION_REVEAL_FLASH_MS);
+          }
+          let focused = false;
+          if (options.focus && !readOnly) {
+            const $pos = editor.state.doc.resolve(Math.min(pos + 1, editor.state.doc.content.size));
+            editor.view.dispatch(editor.state.tr.setSelection(TextSelection.near($pos)));
+            focused = true;
+            // Touch devices keep the keyboard closed: the caret moves, focus does not.
+            const coarse = window.matchMedia?.("(pointer: coarse)").matches ?? false;
+            if (!coarse) editor.view.focus();
+          }
+          return {
+            ok: true,
+            path: pagePath ?? "",
+            opened: false,
+            focused,
+            block: { index: resolved.block.index, type: resolved.block.type, text: resolved.block.text.slice(0, 200) },
+          };
+        },
       }),
-      [drawableBottom, editor, effectiveMainFlowWidth, onSelectionContextChange, persistStrippedLegacyToc, viewportHeight]
+      [drawableBottom, editor, effectiveMainFlowWidth, onSelectionContextChange, pagePath, persistStrippedLegacyToc, readOnly, viewportHeight]
     );
 
     // ── Render ───────────────────────────────────────────────────────────────

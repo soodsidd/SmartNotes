@@ -3506,3 +3506,30 @@ mark {
 @media (pointer: coarse) {
   .paper-notes-dock__control { width: 2.75rem; height: 2.75rem; }
 }
+
+/* SN-432: Companion page_reveal highlight — an overlay in the editor scroll area. */
+.companion-reveal-flash {
+  position: absolute;
+  z-index: 5;
+  pointer-events: none;
+  border-radius: 6px;
+  outline: 2px solid var(--ring);
+  background: color-mix(in srgb, var(--ring) 14%, transparent);
+  animation: companion-reveal-flash 1.8s ease-out forwards;
+}
+
+@keyframes companion-reveal-flash {
+  0%,
+  55% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .companion-reveal-flash {
+    animation: none;
+  }
+}

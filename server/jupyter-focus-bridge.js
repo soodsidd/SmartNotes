@@ -665,15 +665,21 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
   // Switching away from a document with unsaved cell edits is refused unless
   // the owner asked for it (force): Lab keeps that document dirty in its own
   // tab either way, but the view must not yank the owner out mid-edit.
-  const revealCell = async (content, message) => {
+  // SN-432: a Companion reveal (requestId set) is strict: an index past the
+  // end is "not found" rather than clamped to the last cell.
+  const revealCell = async (content, message, strict) => {
     const widgets = Array.isArray(content && content.widgets) ? content.widgets : [];
-    if (!widgets.length) return;
+    if (!widgets.length) return false;
     let index = -1;
     if (typeof message.cellId === 'string' && message.cellId) {
       index = widgets.findIndex((widget) => widget && widget.model && widget.model.id === message.cellId);
     }
-    if (index < 0 && Number.isInteger(message.cellIndex)) index = Math.min(message.cellIndex, widgets.length - 1);
-    if (index < 0) return;
+    if (index < 0 && Number.isInteger(message.cellIndex) && message.cellIndex >= 0) {
+      index = strict
+        ? (message.cellIndex < widgets.length ? message.cellIndex : -1)
+        : Math.min(message.cellIndex, widgets.length - 1);
+    }
+    if (index < 0) return false;
     try {
       content.activeCellIndex = index;
       if (typeof content.scrollToItem === 'function') await content.scrollToItem(index, 'center');
@@ -681,15 +687,26 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
     } catch {
       // Scrolling is best effort; the active cell is already set.
     }
+    return true;
   };
+
+  // SN-432: last owner keystroke inside Lab. A Companion reveal never moves
+  // the active cell while the owner is typing.
+  const OWNER_TYPING_WINDOW_MS = 1500;
+  let lastOwnerKeyAt = 0;
 
   const followCompanion = async (app, message) => {
     const path = normalizeWorkspacePath(message && message.path);
     if (!path) return;
+    const requestId = typeof message.requestId === 'string' && message.requestId.length <= 200 ? message.requestId : null;
     let parts = currentParts(app);
     let reason = null;
     let blocked = false;
-    if (parts.workspacePath !== path) {
+    let cellFound = null;
+    if (requestId && message.guardTyping && Date.now() - lastOwnerKeyAt < OWNER_TYPING_WINDOW_MS) {
+      blocked = true;
+      reason = 'The owner is typing in JupyterLab, so the view was not moved.';
+    } else if (parts.workspacePath !== path) {
       const model = parts.widget && parts.widget.context && parts.widget.context.model;
       if (!message.force && model && model.dirty && hasUnsavedCellEdits(parts)) {
         blocked = true;
@@ -708,12 +725,28 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
     }
     if (!reason) {
       parts = currentParts(app);
-      if (parts.workspacePath === path && parts.isNotebook) await revealCell(parts.content, message);
+      // SN-432: a freshly launched Lab can report the notebook before its
+      // model has loaded; a strict reveal waits for the cells before judging.
+      if (requestId && parts.workspacePath === path && parts.widget) {
+        try {
+          if (parts.widget.context && parts.widget.context.ready) await parts.widget.context.ready;
+          if (parts.widget.revealed) await parts.widget.revealed;
+        } catch {}
+        for (let attempt = 0; attempt < 50; attempt += 1) {
+          parts = currentParts(app);
+          if (parts.isNotebook && parts.content && Array.isArray(parts.content.widgets) && parts.content.widgets.length) break;
+          await new Promise((resolve) => window.setTimeout(resolve, 100));
+        }
+      }
+      if (parts.workspacePath === path && parts.isNotebook) cellFound = await revealCell(parts.content, message, Boolean(requestId));
+      else if (requestId) reason = 'JupyterLab did not open ' + path + ' as a notebook.';
     }
     post({
       source: SOURCE,
       version: VERSION,
       kind: 'follow-result',
+      requestId,
+      cellFound,
       path,
       cellId: typeof message.cellId === 'string' ? message.cellId : null,
       cellIndex: Number.isInteger(message.cellIndex) ? message.cellIndex : null,
@@ -1024,6 +1057,7 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
     // and lets the host (single source of truth for comment detection,
     // findJupyterNaturalLanguageComment) decide and no-op when it isn't.
     const onKeyDown = (event) => {
+      if (!event.ctrlKey && !event.metaKey && !event.altKey) lastOwnerKeyAt = Date.now();
       if (event.defaultPrevented || event.repeat || event.isComposing) return;
       if (event.key !== 'Enter' || event.shiftKey) return;
       const mod = event.metaKey || event.ctrlKey;

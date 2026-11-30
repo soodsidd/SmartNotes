@@ -165,6 +165,13 @@ import {
   type DeepWorkFollowRequest,
 } from "@/lib/deep-work-follow";
 import {
+  COMPANION_REVEAL_TYPING_WINDOW_MS,
+  parseCompanionRevealRequest,
+  pollUntil,
+  runCompanionReveal,
+  type CompanionRevealResult,
+} from "@/lib/companion-reveal";
+import {
   parseCompanionCommandEvent,
   upsertCompanionCommand,
   type CompanionCommandEntry,
@@ -1390,6 +1397,17 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   const [cancellingCellWakeIds, setCancellingCellWakeIds] = React.useState<string[]>([]);
   const [cellWakeErrors, setCellWakeErrors] = React.useState<Record<string, string>>({});
   const cellWakeEventRef = React.useRef<((wake: CompanionCellWake) => void) | null>(null);
+  // SN-432: Companion page_reveal. The socket effect forwards requests here;
+  // the handler (bound after openPage) runs open-then-scroll and answers.
+  const companionRevealRef = React.useRef<((payload: unknown) => void) | null>(null);
+  const [jupyterReveal, setJupyterReveal] = React.useState<
+    { requestId: string; pagePath: string; cellId: string | null; cellIndex: number | null } | null
+  >(null);
+  const jupyterRevealWaitersRef = React.useRef(new Map<string, (result: CompanionRevealResult) => void>());
+  const handleJupyterRevealResult = React.useCallback((requestId: string, result: CompanionRevealResult) => {
+    jupyterRevealWaitersRef.current.get(requestId)?.(result);
+  }, []);
+  const ownerKeyAtRef = React.useRef(0);
   const cellWakeSyncRef = React.useRef<(() => void) | null>(null);
   // "Viewed" = the companion is open AND showing that exact thread right now.
   const isCompanionThreadViewedNow = React.useCallback(
@@ -3159,6 +3177,8 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     const handleCellWakeResync = () => cellWakeSyncRef.current?.();
     socket.on("companion_cell_wake", handleCellWake);
     socket.on("connect", handleCellWakeResync);
+    const handleCompanionReveal = (payload: unknown) => companionRevealRef.current?.(payload);
+    socket.on("companion_reveal", handleCompanionReveal);
 
     return () => {
       socket.off("connect", handleSocketConnect);
@@ -3172,6 +3192,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       socket.off("workspace_companion_action", handleWorkspaceCompanionAction);
       socket.off("companion_cell_wake", handleCellWake);
       socket.off("connect", handleCellWakeResync);
+      socket.off("companion_reveal", handleCompanionReveal);
       socket.disconnect();
       socketRef.current = null;
       setSyncConnectionState("disconnected");
@@ -5053,6 +5074,78 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     },
     [applySelection, dismissGhostVersions, flushPageInk, flushSave, replaceTreePage, snapshotLeavingPage, tree]
   );
+  const openPageRef = React.useRef(openPage);
+  openPageRef.current = openPage;
+
+  // SN-432: the owner is "typing" when a plain keystroke landed in an editable
+  // surface within the typing window. A reveal then refuses instead of moving
+  // the view or caret. Keystrokes inside the Lab frame are guarded by its bridge.
+  React.useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select, [contenteditable='true']"))) {
+        ownerKeyAtRef.current = Date.now();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
+
+  companionRevealRef.current = (payload: unknown) => {
+    const socket = socketRef.current;
+    const requestId = payload && typeof payload === "object" ? (payload as { requestId?: unknown }).requestId : undefined;
+    if (!socket || typeof requestId !== "string") return;
+    // Only a visible window moves; hidden tabs decline so the server can tell
+    // "no visible Smart Notes" apart from a timeout.
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      socket.emit("companion_reveal_result", { requestId, declined: true });
+      return;
+    }
+    const request = parseCompanionRevealRequest(payload);
+    if (!request) {
+      socket.emit("companion_reveal_result", { requestId, result: { ok: false, code: "INVALID_INPUT", error: "The reveal request was malformed." } });
+      return;
+    }
+    void runCompanionReveal(request, {
+      activePath: () => draftRef.current?.path ?? null,
+      ownerTyping: () => {
+        const active = typeof document !== "undefined" ? document.activeElement : null;
+        const editable = active instanceof HTMLElement && (active.isContentEditable || active.matches("input, textarea, select"));
+        return editable && Date.now() - ownerKeyAtRef.current < COMPANION_REVEAL_TYPING_WINDOW_MS;
+      },
+      openPage: (path) => openPageRef.current(path),
+      waitFor: (ready, timeoutMs) => pollUntil(ready, timeoutMs),
+      editorReady: (path) => draftRef.current?.path === path && editorRef.current?.getPagePath() === path,
+      revealBlock: (target, options) =>
+        editorRef.current?.revealBlock(target, options) ??
+        { ok: false, code: "EDITOR_TIMEOUT", error: "The page editor is not mounted." },
+      revealCell: (path, target, timeoutMs) => new Promise<CompanionRevealResult>((resolve) => {
+        if (draftRef.current?.noteType !== "jupyter") {
+          resolve({ ok: false, code: "UNSUPPORTED_PAGE", error: `${path} is not open as a Jupyter page.` });
+          return;
+        }
+        const waiters = jupyterRevealWaitersRef.current;
+        const finish = (result: CompanionRevealResult) => {
+          if (!waiters.has(request.requestId)) return;
+          waiters.delete(request.requestId);
+          window.clearTimeout(timer);
+          setJupyterReveal((current) => (current?.requestId === request.requestId ? null : current));
+          resolve(result);
+        };
+        const timer = window.setTimeout(() => finish({
+          ok: false,
+          code: "JUPYTER_TIMEOUT",
+          error: "The JupyterLab frame did not become ready in time, so the cell was not revealed.",
+        }), Math.max(1, timeoutMs));
+        waiters.set(request.requestId, finish);
+        setJupyterReveal({ requestId: request.requestId, pagePath: path, cellId: target.cellId, cellIndex: target.cellIndex });
+      }),
+      now: () => Date.now(),
+    }).then((result) => {
+      socket.emit("companion_reveal_result", { requestId: request.requestId, result: result.ok ? { ...result, path: request.path } : result });
+    });
+  };
 
   const rememberPaperReturnScroll = React.useCallback((referringPath: string | null | undefined) => {
     if (!referringPath || isBibliographyPath(referringPath)) {
@@ -8446,6 +8539,8 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
                         externalConflict={visible && activeProjectWorkspace ? workspaceDocumentConflict : null}
                         externalRun={visible && activeProjectWorkspace ? workspaceCellRun : null}
                         externalFollow={visible && activeProjectWorkspace ? workspaceFollow : null}
+                        externalReveal={visible && jupyterReveal?.pagePath === entry.pagePath ? jupyterReveal : null}
+                        onRevealResult={handleJupyterRevealResult}
                         followCompanion={followCompanion}
                         onFollowCompanionChange={visible && activeProjectWorkspace ? setFollowCompanion : undefined}
                         companionCommands={visible && activeProjectWorkspace ? companionCommands : undefined}
