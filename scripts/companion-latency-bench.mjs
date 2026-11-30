@@ -24,6 +24,12 @@
  *     before the app recorded browser timing). Both are always captured and the
  *     report shows which one fed each number.
  *
+ * SN-430: the long-page-resume scenario keeps ONE page open and sends a seed
+ * turn (counted as warmup) followed by --runs follow-ups on the same thread, so
+ * the provider resumes its session. Every sample also records the prompt size
+ * the server handed the provider (turn_run_start.prompt_chars) and, when the
+ * app reports it, whether the page went in full or as a reference.
+ *
  * Isolation: a throwaway vault, state dir and CLI_CHAT_RUNTIME_DIR under the OS
  * temp dir; only the Companion *settings* files are copied (read-only) from the
  * owner's runtime dir so the model/effort/system prompt match real use. The
@@ -33,6 +39,7 @@
  * Usage:
  *   node scripts/companion-latency-bench.mjs [--runs=5] [--warmup=1]
  *        [--label=baseline] [--out=evidence/SN-429] [--headed]
+ *        [--scenarios=long-page,short-page,long-page-resume]
  *        [--source-runtime-dir=~/.cli-chat/dev-workspace/smart-notes]
  *        [--url=http://localhost:PORT --runtime-dir=<dir> --vault=<dir>]  (reuse a running server)
  */
@@ -65,6 +72,8 @@ const SOURCE_RUNTIME_DIR = path.resolve(
   String(args["source-runtime-dir"] || path.join(os.homedir(), ".cli-chat", "dev-workspace", "smart-notes"))
 );
 const PROMPT = String(args.prompt || "In two sentences, what is this page about?");
+const FOLLOWUP_PROMPT = String(args["followup-prompt"] || "Name one more practical detail from this page in one sentence.");
+const SCENARIO_FILTER = args.scenarios ? new Set(String(args.scenarios).split(",").map((x) => x.trim()).filter(Boolean)) : null;
 const MODEL_EVENT_TYPES = new Set(["token", "thinking", "tool_call", "tool_result", "command"]);
 const CLIENT_EVENTS = {
   send: "companion_send",
@@ -266,7 +275,9 @@ async function main() {
   const scenarios = [
     { id: "long-page", title: "Operations handbook", html: longHtml, chars: longChars },
     { id: "short-page", title: "Grocery list", html: SHORT_PAGE_HTML, chars: SHORT_PAGE_HTML.replace(/<[^>]+>/g, "").length },
-  ];
+    // SN-430: same page, same thread; the scored turns are resumed follow-ups.
+    { id: "long-page-resume", title: "Operations handbook", html: longHtml, chars: longChars, resume: true },
+  ].filter((scenario) => !SCENARIO_FILTER || SCENARIO_FILTER.has(scenario.id));
 
   const browser = await chromium.launch({ headless: !args.headed });
   const context = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
@@ -277,18 +288,29 @@ async function main() {
   const samples = [];
   try {
     for (const scenario of scenarios) {
-      for (let i = 0; i < WARMUP + RUNS; i += 1) {
-        const warm = i < WARMUP;
-        // Fresh page per run = fresh Companion thread (no provider resume / growing history).
-        const fileName = `${scenario.id}-${LABEL}-${i}-${Date.now()}.html`;
-        fs.writeFileSync(path.join(sectionDir, fileName), pageFile(scenario.title, scenario.html), "utf8");
-        const pagePath = `${NOTEBOOK}/${SECTION}/${fileName}`;
-        const sample = await runTurn(page, baseUrl, pagePath);
+      // A resume scenario needs at least one seed turn to create the session.
+      const warmup = scenario.resume ? Math.max(1, WARMUP) : WARMUP;
+      let resumePagePath = null;
+      for (let i = 0; i < warmup + RUNS; i += 1) {
+        const warm = i < warmup;
+        let pagePath = resumePagePath;
+        if (!pagePath) {
+          // Fresh page = fresh Companion thread (no provider resume / growing history).
+          const fileName = `${scenario.id}-${LABEL}-${i}-${Date.now()}.html`;
+          fs.writeFileSync(path.join(sectionDir, fileName), pageFile(scenario.title, scenario.html), "utf8");
+          pagePath = `${NOTEBOOK}/${SECTION}/${fileName}`;
+          if (scenario.resume) resumePagePath = pagePath;
+        }
+        const followUp = Boolean(scenario.resume && i > 0);
+        const sample = await runTurn(page, baseUrl, pagePath, {
+          navigate: !followUp,
+          prompt: followUp ? FOLLOWUP_PROMPT : PROMPT,
+        });
         sample.scenario = scenario.id;
         sample.warmup = warm;
         sample.run = i;
         samples.push(sample);
-        console.log(`[bench] ${scenario.id} ${warm ? "warmup" : `run ${i - WARMUP + 1}/${RUNS}`}: ` +
+        console.log(`[bench] ${scenario.id} ${warm ? "warmup" : `run ${i - warmup + 1}/${RUNS}`}: ` +
           `firstOutput=${sample.observer.firstModelOutputMs}ms firstText=${sample.observer.firstTextMs}ms ` +
           `done=${sample.observer.doneMs}ms status=${sample.observer.statusMs ?? "-"}ms turn=${sample.turnId}`);
       }
@@ -315,9 +337,10 @@ async function main() {
     model: samples.find((s) => s.trace.model)?.trace.model || chatSettings.codexModel || "",
     effort: chatSettings.codexEffort || "",
     prompt: PROMPT,
+    followUpPrompt: FOLLOWUP_PROMPT,
     runsPerScenario: RUNS,
     warmupPerScenario: WARMUP,
-    scenarios: scenarios.map(({ id, chars }) => ({ id, pageChars: chars })),
+    scenarios: scenarios.map(({ id, chars, resume }) => ({ id, pageChars: chars, resume: Boolean(resume) })),
     copiedSettings,
     runtimeDir,
   });
@@ -333,7 +356,7 @@ async function main() {
   }
 }
 
-async function runTurn(page, baseUrl, pagePath) {
+async function runTurn(page, baseUrl, pagePath, { navigate = true, prompt = PROMPT } = {}) {
   let turnId = null;
   const onRequest = (req) => {
     if (req.url().endsWith("/api/chat/send") && req.method() === "POST") {
@@ -342,16 +365,18 @@ async function runTurn(page, baseUrl, pagePath) {
   };
   page.on("request", onRequest);
   try {
-    const hydrated = page.waitForResponse((r) => r.url().includes("/api/ui-state") && r.request().method() === "GET", { timeout: 120_000 }).catch(() => null);
-    await page.goto(`${baseUrl}/?page=${encodeURIComponent(pagePath)}`, { waitUntil: "domcontentloaded", timeout: 180_000 });
-    await hydrated;
+    if (navigate) {
+      const hydrated = page.waitForResponse((r) => r.url().includes("/api/ui-state") && r.request().method() === "GET", { timeout: 120_000 }).catch(() => null);
+      await page.goto(`${baseUrl}/?page=${encodeURIComponent(pagePath)}`, { waitUntil: "domcontentloaded", timeout: 180_000 });
+      await hydrated;
+    }
     await page.getByTestId("rich-text-editor").first().waitFor({ state: "visible", timeout: 120_000 });
     if (!(await page.getByTestId("ai-input").first().isVisible().catch(() => false))) {
       await page.getByTestId("ai-toggle-btn").first().click();
     }
     const input = page.getByTestId("ai-input").filter({ visible: true }).first();
     await input.waitFor({ state: "visible", timeout: 60_000 });
-    await input.fill(PROMPT);
+    await input.fill(prompt);
     await page.evaluate(() => window.__snBenchArm());
     await page.getByTestId("ai-send-btn").filter({ visible: true }).first().click();
     await page.waitForFunction(() => window.__snBench && window.__snBench.doneAt !== null, null, { timeout: TURN_TIMEOUT_MS, polling: 50 });
@@ -396,7 +421,14 @@ function joinTrace(sample, trace) {
     return Number.isFinite(v) ? v : toMs(r.ts);
   };
   const spawned = rows.find((r) => r.event === "provider_spawned");
+  const runStart = rows.find((r) => r.event === "turn_run_start");
+  const created = rows.find((r) => r.event === "turn_created");
   const t = {
+    resumed: Boolean(spawned?.resume),
+    promptChars: Number.isFinite(runStart?.prompt_chars) ? runStart.prompt_chars : null,
+    providerInputChars: Number.isFinite(spawned?.provider_input_chars) ? spawned.provider_input_chars : null,
+    pageContextChars: typeof created?.page_context === "string" ? created.page_context.length : null,
+    pageContextMode: runStart?.page_context_mode || "",
     model: spawned?.model || "",
     provider: spawned?.provider || "",
     turnCreated: at((r) => r.event === "turn_created"),
@@ -433,6 +465,7 @@ function joinTrace(sample, trace) {
     providerExitToDoneMs: diff(t.doneEmitted, t.providerExit),
     doneEmitToRenderMs: hasClient && t.clientDone !== null ? diff(t.clientDone, t.doneEmitted) : diff(obs.doneAt, t.doneEmitted),
     clientVsObserverSendSkewMs: hasClient ? diff(t.clientSend, obs.sendAt) : null,
+    promptChars: t.promptChars,
   };
 }
 
@@ -447,6 +480,7 @@ const METRIC_KEYS = [
   ["completionEventToDoneMs", "Provider completion event → done"],
   ["providerExitToDoneMs", "Provider exit → done (neg = done first)"],
   ["doneEmitToRenderMs", "Done emitted → rendered"],
+  ["promptChars", "Prompt handed to provider (chars)"],
 ];
 
 function summarize(samples, meta) {
@@ -459,6 +493,7 @@ function summarize(samples, meta) {
       n: list.length,
       failed: list.filter((s) => s.trace.doneStatus && s.trace.doneStatus !== "completed").length,
       timingSource: [...new Set(list.map((s) => s.metrics.source))].join(","),
+      pageContextModes: [...new Set(list.map((s) => s.trace.pageContextMode || "(not reported)"))].join(","),
     };
     for (const [key] of METRIC_KEYS) {
       const xs = list.map((s) => s.metrics[key]).filter((v) => v !== null && v !== undefined);
@@ -475,7 +510,7 @@ function renderTable(report) {
   ];
   for (const [scenario, s] of Object.entries(report.summary)) {
     const chars = report.scenarios.find((x) => x.id === scenario)?.pageChars;
-    lines.push("", `${scenario} (${chars} chars, n=${s.n}, failed=${s.failed}, timing=${s.timingSource})`);
+    lines.push("", `${scenario} (${chars} chars, n=${s.n}, failed=${s.failed}, timing=${s.timingSource}, page=${s.pageContextModes})`);
     lines.push(`  ${"metric".padEnd(42)} ${"p50 ms".padStart(8)} ${"p90 ms".padStart(8)}`);
     for (const [key, label] of METRIC_KEYS) {
       const m = s[key];
