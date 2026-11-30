@@ -357,10 +357,19 @@ async function runTurn(page, baseUrl, pagePath) {
     await page.waitForFunction(() => window.__snBench && window.__snBench.doneAt !== null, null, { timeout: TURN_TIMEOUT_MS, polling: 50 });
     const obs = await page.evaluate(() => { window.__snBenchStop?.(); return { ...window.__snBench }; });
     const replyText = await page.locator('[data-testid="ai-transcript"] .chat-prose').last().innerText().catch(() => "");
+    let anomalyShot = null;
+    if (obs.firstTextAt === null || !replyText.trim()) {
+      // The turn ended but no reply text was visible in the panel: keep evidence.
+      anomalyShot = path.join(OUT_DIR, `anomaly-${LABEL}-${Date.now()}.png`);
+      fs.mkdirSync(OUT_DIR, { recursive: true });
+      await page.screenshot({ path: anomalyShot, fullPage: false }).catch(() => { anomalyShot = null; });
+      console.warn(`[bench] turn ended with no visible reply text; screenshot ${anomalyShot}`);
+    }
     return {
       turnId,
       pagePath,
       replyChars: replyText.trim().length,
+      anomalyShot,
       observerRaw: obs,
       observer: {
         statusMs: obs.statusAt !== null ? obs.statusAt - obs.sendAt : null,

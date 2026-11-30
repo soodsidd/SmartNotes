@@ -6298,6 +6298,31 @@
         { "path": "tests/companion-log-form-bridge.test.ts" },
         { "path": "tests/deep-work-companion-binding.test.ts" }
       ]
+    },
+    {
+      "id": "unit-sn-429-companion-turn-completion",
+      "name": "Companion turn finishes on the provider completion event",
+      "description": "Jest: Codex turn done on turn.completed before exit, exit-only and non-zero-exit fallbacks, lingering-process kill, resumed follow-up waits for previous exit, working status at provider start, and browser Send/render timing records.",
+      "intent": "Keeps Codex Companion turns finishing on their completion event without leaking the exiting process, and keeps progress and browser timing visible.",
+      "whenToRun": "Pre-merge when changing Companion provider turn lifecycle, Codex event parsing, provider process cleanup, or Companion status/timing rendering.",
+      "failureMeaning": "Turns may finish late again, leak provider processes, race a resumed session, or lose the working status or browser timing trace.",
+      "appType": "node",
+      "command": "npm test -- tests/sn-429-companion-turn-completion.test.ts tests/sn-429-companion-turn-progress.test.tsx",
+      "timeoutMs": 120000,
+      "enabled": true,
+      "tags": [ "unit", "node", "companion", "codex", "targeted" ],
+      "feature": "companion",
+      "testType": "integration",
+      "suite": "targeted",
+      "risk": "high",
+      "cost": "fast",
+      "lifecycle": "pre-merge",
+      "addedBy": "SN-429",
+      "addedAt": "2026-11-30",
+      "sourceFiles": [
+        { "path": "tests/sn-429-companion-turn-completion.test.ts" },
+        { "path": "tests/sn-429-companion-turn-progress.test.tsx" }
+      ]
     }
   ]
 }

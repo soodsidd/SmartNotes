@@ -100,6 +100,7 @@ const DEFAULTS = {
   requestTimeout: 0,           // deprecated alias for idleKillMs (0 = disabled)
   idleWarningMs: 30_000,
   idleKillMs: 0,               // 0 = no idle-kill (codex/claude tool calls can run silently for >90s)
+  providerExitGraceMs: 10_000, // SN-429: after a provider's completion event, kill it if it has not exited by then
   maxHistoryJobs: 20,
   urlFetchMaxChars: 8000,
   verbose: true,
@@ -1967,6 +1968,17 @@ function createChatModule(httpServer, io, userConfig = {}) {
     // SN-356: per-turn overlay; the module-level sandboxCfg is never mutated.
     const turnSandboxCfg = applyComputerAccess(sandboxCfg, computerAccess);
     const sessionScopeKey = job.sessionScopeKey;
+    // SN-429: a turn may finish on its provider's completion event while that
+    // process is still exiting (flushing its session). Never start the next
+    // turn of the same provider session until the previous process has closed,
+    // or a resume could race the session it continues.
+    const exiting = Object.entries(jobs).find(([id, other]) => id !== chatId && other && other.proc &&
+      other.doneEmitted && other.provider === provider && other.sessionScopeKey === sessionScopeKey && other.procClosed);
+    if (exiting) {
+      logTrace('turn_run_waiting_for_previous_exit', { turn_id: chatId, provider, previous_turn_id: exiting[0] });
+      exiting[1].procClosed.then(() => runChat(chatId, prompt, systemPrompt, provider, model, runOptions));
+      return;
+    }
     let existingSession = getProviderSession(provider, sessionScopeKey);
     if (job.deepWork) {
       const binding = sessionState[provider]?.[sessionScopeKey];
@@ -2176,6 +2188,7 @@ function createChatModule(httpServer, io, userConfig = {}) {
     try {
       proc = spawn(cmd, args, spawnOpts);
       job.proc = proc;
+      job.procClosed = new Promise((resolve) => { job.resolveProcClosed = resolve; });
       logTrace('provider_spawned', {
         turn_id: chatId,
         provider,
@@ -2201,6 +2214,10 @@ function createChatModule(httpServer, io, userConfig = {}) {
       emitDone(chatId, 'failed');
       return;
     }
+
+    // SN-429: visible progress as soon as the provider starts. Status events are
+    // not model output and never count as visible turn output.
+    emitStatus(chatId, 'Working…', { provider, kind: 'progress', code: 'provider_working' });
 
     if (stdinData) {
       try { proc.stdin.write(stdinData); proc.stdin.end(); } catch {}
@@ -2253,6 +2270,24 @@ function createChatModule(httpServer, io, userConfig = {}) {
       }
     }
 
+    // SN-429: the turn finished on the provider's completion event; process
+    // exit is now cleanup only. Kill the tree if it lingers so nothing leaks.
+    let exitGraceTimer = null;
+    function finishOnCompletionEvent(status, extra = {}) {
+      if (job.doneEmitted || job.status !== 'running') return;
+      logTrace('provider_completion_event', { turn_id: chatId, provider, child_pid: proc.pid || 0, status });
+      emitDone(chatId, status, { provider, ...extra });
+      const graceMs = Number.isFinite(cfg.providerExitGraceMs) && cfg.providerExitGraceMs >= 0
+        ? cfg.providerExitGraceMs : DEFAULTS.providerExitGraceMs;
+      exitGraceTimer = setTimeout(() => {
+        if (job.proc !== proc) return;
+        logTrace('provider_exit_grace_kill', { turn_id: chatId, provider, child_pid: proc.pid || 0, grace_ms: graceMs });
+        killProcessTree(proc);
+      }, graceMs);
+      if (typeof exitGraceTimer.unref === 'function') exitGraceTimer.unref();
+    }
+    job.finishOnCompletionEvent = finishOnCompletionEvent;
+
     proc.stderr.on('data', d => {
       if (job.status === 'cancelled') return;
       const chunk = d.toString('utf8');
@@ -2290,6 +2325,9 @@ function createChatModule(httpServer, io, userConfig = {}) {
     proc.on('close', (code, signal) => {
       if (claudeSystemPromptCleanup) claudeSystemPromptCleanup();
       clearIdleTimers();
+      clearTimeout(exitGraceTimer);
+      if (job.finishOnCompletionEvent === finishOnCompletionEvent) job.finishOnCompletionEvent = null;
+      if (typeof job.resolveProcClosed === 'function') job.resolveProcClosed();
       const statusBeforeClose = job.status;
       const doneEmitted = !!job.doneEmitted;
       const stderrChars = stderrBuf.length;
@@ -2362,6 +2400,8 @@ function createChatModule(httpServer, io, userConfig = {}) {
 
     proc.on('error', err => {
       clearIdleTimers();
+      clearTimeout(exitGraceTimer);
+      if (typeof job.resolveProcClosed === 'function') job.resolveProcClosed();
       const statusBeforeError = job.status;
       job.proc = null;
       job.status = 'failed';
@@ -2494,6 +2534,16 @@ function createChatModule(httpServer, io, userConfig = {}) {
           if (content && !streamed) {
             setStreamed(true);
             emitToken(chatId, content);
+          }
+        } else if (event.type === 'turn.completed') {
+          // SN-429: Codex's own completion event ends the turn; process exit is
+          // only the fallback (see proc 'close'). A rejected resume with no
+          // output is left to the close handler, which relaunches fresh.
+          markTerminal();
+          const job = ensureJob(chatId);
+          if (job.resumeRejected && !job.providerSessionId && !job.providerStarted && !hasVisibleTurnOutput(job)) return;
+          if (typeof job.finishOnCompletionEvent === 'function') {
+            job.finishOnCompletionEvent(job.deepWork && job.errorEmitted ? 'failed' : 'completed');
           }
         } else if (event.type === 'turn.failed') {
           const err = event.error?.message || event.message || 'Codex run failed';

@@ -47,6 +47,7 @@ import {
 } from "lucide-react";
 import { io, type Socket } from "socket.io-client";
 import { toast } from "sonner";
+import { createCompanionTurnTiming } from "@/lib/companion-turn-timing";
 import { AiSidebar, MobileAiSheet, type AiComposerAttachment, type AiComposerFailedSend, type AiComposerSnapshot, type AiSidebarMessage } from "@/components/ai-sidebar";
 import { SearchModal } from "@/components/search-modal";
 import { Button } from "@/components/ui/button";
@@ -1368,6 +1369,8 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   // SN-132 live-turn reattach state.
   // Highest applied chat_event seq for the observed turn (the resume cursor).
   const activeTurnLastSeqRef = React.useRef(-1);
+  // SN-429: browser Send / first-text / done render times → chat trace.
+  const companionTurnTimingRef = React.useRef(createCompanionTurnTiming());
   // Page + scope the in-flight turn belongs to (for durable pointer cleanup).
   const activeTurnContextRef = React.useRef<{ path: string; scopeKey: string } | null>(null);
   const pendingTerminalTurnPersistRef = React.useRef<{ path: string; scopeKey: string; turnId: string; keep: boolean } | null>(null);
@@ -2848,6 +2851,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
 
       if (event.type === "token") {
         const text = typeof payload.text === "string" ? payload.text : "";
+        if (text.trim()) companionTurnTimingRef.current.firstText(event.turn_id);
         updateAiMessage(assistantMessageId, (message) => ({
           ...message,
           content: `${message.content}${text}`,
@@ -2868,6 +2872,13 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       }
 
       if (event.type === "tool_call" || event.type === "status") {
+        if (payload.code === "provider_working") {
+          // SN-429: provider started — show the quiet working status (not a
+          // verbose timeline entry) until reply text or the terminal event.
+          const workingStatus = typeof payload.message === "string" && payload.message.trim() ? payload.message : "Working…";
+          updateAiMessage(assistantMessageId, (message) => ({ ...message, workingStatus }));
+          return;
+        }
         if (payload.code === "transcript_fallback" && typeof payload.message === "string") {
           const continuityNotice = payload.message;
           updateAiMessage(assistantMessageId, (message) => ({ ...message, continuityNotice }));
@@ -2905,6 +2916,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         updateAiMessage(assistantMessageId, (message) => ({
           ...message,
           isStreaming: false,
+          workingStatus: undefined,
           errorMessage: typeof payload.message === "string" ? payload.message : "Something went wrong.",
         }));
         return;
@@ -2917,9 +2929,11 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         // silently-truncated bubble.
         const status = typeof payload.status === "string" ? payload.status : "completed";
         const { isFailure, note: failureNote } = describeTerminalTurnStatus(status);
+        companionTurnTimingRef.current.done(event.turn_id, status);
         updateAiMessage(assistantMessageId, (message) => ({
           ...message,
           isStreaming: false,
+          workingStatus: undefined,
           resumeTurnId: typeof payload.resume_turn_id === "string" ? payload.resume_turn_id : undefined,
           errorMessage:
             isFailure && !message.content.trim() ? failureNote : message.errorMessage ?? null,
@@ -6716,6 +6730,8 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     attachments: AiComposerAttachment[] = [],
     options: AiSubmitOptions = {}
   ) => {
+    // SN-429: Send time for the chat trace, captured before any await.
+    const sendStartedAt = Date.now();
     const origin = options.origin ?? "app";
     const retryOf = options.retryOf ?? null;
     if (origin === "composer" && !retryOf) {
@@ -7033,6 +7049,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       }
       // Accepted: the composer attachments' preview URLs are no longer needed.
       revokeComposerAttachmentUrls(attachments);
+      companionTurnTimingRef.current.send(turnId, sendStartedAt, { origin });
     } catch (error) {
       if (inlineRelayRef.current?.turnId === turnId) {
         inlineRelayRef.current = null;

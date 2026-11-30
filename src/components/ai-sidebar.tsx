@@ -76,6 +76,8 @@ export interface AiSidebarMessage {
   errorMessage?: string | null;
   resumeTurnId?: string;
   continuityNotice?: string;
+  /** SN-429: live "provider is working" status; shown only until reply text arrives. */
+  workingStatus?: string;
   timeline?: AiSidebarTimelineEntry[];
 }
 
@@ -1650,6 +1652,9 @@ function AssistantMessageRow({
         )}
         {message.errorMessage ? (
           <p className="mt-2 text-xs text-destructive">{message.errorMessage}</p>
+        ) : null}
+        {message.isStreaming && message.workingStatus && !message.content.trim() ? (
+          <p className="mt-2 text-xs text-muted-foreground" role="status" data-testid="ai-turn-status">{message.workingStatus}</p>
         ) : null}
         {message.continuityNotice ? (
           <p className="mt-2 text-xs text-muted-foreground" role="status">{message.continuityNotice}</p>
