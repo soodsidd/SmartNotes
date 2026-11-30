@@ -6323,6 +6323,30 @@
         { "path": "tests/sn-429-companion-turn-completion.test.ts" },
         { "path": "tests/sn-429-companion-turn-progress.test.tsx" }
       ]
+    },
+    {
+      "id": "unit-sn-431-companion-warm-codex",
+      "name": "Companion Codex turns reuse a warm app-server process",
+      "description": "Jest: Computer-OFF Codex turns reuse one warm codex app-server (resume, fresh thread, streamed reply text), desktop-tool stripping and owner-config neutralisation on the warm process, tool-surface check, Computer-ON stays on spawn-per-turn, crash and failed-resume fallback to codex exec with no lost turn, visible failure after output, cancel via turn/interrupt, config-change respawn with stale-thread unload, warm-off/model-less fallback, and idle shutdown.",
+      "intent": "Keeps warm Codex reuse fast without weakening Computer-access gating, resume, cancel, or crash recovery.",
+      "whenToRun": "Pre-merge when changing the Codex warm process (packages/cli-chat/codex-warm.js), Codex launch args or sandbox gating, provider session resume, or Companion cancel.",
+      "failureMeaning": "Companion turns may lose a turn on a warm-process crash, expose desktop or owner-config tools on Computer-OFF turns, resume stale history, fail to stop, or leak idle Codex processes.",
+      "appType": "node",
+      "command": "npm test -- tests/sn-431-companion-warm-codex.test.ts",
+      "timeoutMs": 120000,
+      "enabled": true,
+      "tags": [ "unit", "node", "companion", "codex", "targeted" ],
+      "feature": "companion",
+      "testType": "integration",
+      "suite": "targeted",
+      "risk": "high",
+      "cost": "fast",
+      "lifecycle": "pre-merge",
+      "addedBy": "SN-431",
+      "addedAt": "2026-11-30",
+      "sourceFiles": [
+        { "path": "tests/sn-431-companion-warm-codex.test.ts" }
+      ]
     }
   ]
 }

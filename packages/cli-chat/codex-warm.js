@@ -28,6 +28,16 @@ const DEFAULT_IDLE_MS = 10 * 60 * 1000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_PROCESSES = 3;
 const THREAD_BUSY_WAIT_MS = 15_000;
+const RESPAWN_BACKOFF_MS = 60_000;
+// One host-exit hook for every pool: warm processes never outlive the server.
+const livePools = new Set();
+let hostExitHookInstalled = false;
+function installHostExitHook() {
+  if (hostExitHookInstalled) return;
+  hostExitHookInstalled = true;
+  process.once('exit', () => { for (const pool of livePools) pool.shutdown('host exit'); });
+}
+const BENIGN_EXIT_REASONS = /^(idle shutdown|evicted|host exit|shutdown)$/;
 
 function killTree(proc) {
   if (!proc || proc.pid === undefined) return;
@@ -200,6 +210,13 @@ class CodexAppServer extends EventEmitter {
     });
   }
 
+  /** Unload a thread another process advanced, so the next warm turn re-reads it from disk. */
+  forgetThread(threadId) {
+    if (!this.loadedThreads.has(threadId) || this.activeThreads.has(threadId)) return;
+    this.loadedThreads.delete(threadId);
+    if (this.state === 'ready') this.request('thread/unsubscribe', { threadId }, 10_000).catch(() => {});
+  }
+
   notify(method, params) {
     this._write(params === undefined ? { jsonrpc: '2.0', method } : { jsonrpc: '2.0', method, params });
   }
@@ -222,8 +239,7 @@ class CodexAppServer extends EventEmitter {
   kill(reason = 'killed') {
     const proc = this.proc;
     this._die(reason);
-    if (proc && proc.exitCode === null && !proc.killed) killTree(proc);
-    else if (proc) killTree(proc);
+    if (proc) killTree(proc);
   }
 }
 
@@ -284,21 +300,18 @@ class WarmCodexTurn extends EventEmitter {
       const busy = threadId ? server.activeThreads.get(threadId) : null;
       if (busy) {
         await Promise.race([busy, new Promise(r => { const t = setTimeout(r, THREAD_BUSY_WAIT_MS); t.unref?.(); })]);
-        if (server.activeThreads.get(threadId) === busy) throw Object.assign(new Error('previous turn on this thread is still running'), { fallback: true });
+        if (server.activeThreads.get(threadId) === busy) throw Object.assign(new Error('previous turn on this thread is still running'), { fallback: true, healthy: true });
       }
       if (this.closed || this.cancelled) return;
       if (threadId && !server.loadedThreads.has(threadId)) {
         try {
           await server.request('thread/resume', { ...this.threadResumeParams, threadId, excludeTurns: true });
         } catch (err) {
-          if (err.rpcError) {
-            // Codex rejected the thread itself (e.g. no rollout). Report it the
-            // way `codex exec resume` does so the rejected-resume relaunch and
-            // missing-thread handling in cli-chat apply unchanged.
-            this._emitLine({ type: 'turn.failed', error: { message: err.message } });
-            this._finish(1);
-            return;
-          }
+          // Codex rejected the thread itself (e.g. no rollout). Nothing ran, so
+          // rerun the turn with `codex exec resume`: its rejected-resume and
+          // missing-thread handling then apply exactly as before. A healthy
+          // process stays warm.
+          if (err.rpcError) throw Object.assign(err, { fallback: true, healthy: true });
           throw err;
         }
         server.loadedThreads.add(threadId);
@@ -346,7 +359,7 @@ class WarmCodexTurn extends EventEmitter {
       this.warmFallback = true;
       this.fallbackReason = reason;
       this.logTrace('codex_warm_fallback', { turn_id: this.chatId, child_pid: this.pid || 0, reason, turn_accepted: this.turnAccepted });
-      if (/timed out|not writable|unhealthy|still running/.test(reason)) this.server.kill(`unhealthy: ${reason}`);
+      if (!err?.healthy && this.server.alive) this.server.kill(`unhealthy: ${reason}`);
       this._finish(1);
       return;
     }
@@ -400,12 +413,6 @@ class WarmCodexTurn extends EventEmitter {
           this.itemStarted = true;
         }
         this._emitLine({ type: 'item.completed', item });
-        return;
-      }
-      case 'error': {
-        if (params.willRetry) return;
-        const message = params.error?.message || 'Codex error';
-        this._emitLine({ type: 'item.completed', item: { id: 'error', type: 'error', message } });
         return;
       }
       case 'turn/completed': {
@@ -496,15 +503,10 @@ class WarmCodexTurn extends EventEmitter {
  */
 function createCodexWarmPool({ spawnFn, logTrace, idleMs = DEFAULT_IDLE_MS, maxProcesses = DEFAULT_MAX_PROCESSES, requestTimeoutMs } = {}) {
   const servers = new Map(); // key -> CodexAppServer
+  const backoffUntil = new Map(); // key -> epoch ms; a config whose process failed is not respawned before then
   const trace = logTrace || (() => {});
   let idleTimer = null;
-  let exitHookInstalled = false;
-
-  function installExitHook() {
-    if (exitHookInstalled) return;
-    exitHookInstalled = true;
-    process.once('exit', () => shutdown('host exit'));
-  }
+  let pool = null;
 
   function scheduleIdleSweep() {
     if (idleTimer || !(idleMs > 0)) return;
@@ -539,6 +541,7 @@ function createCodexWarmPool({ spawnFn, logTrace, idleMs = DEFAULT_IDLE_MS, maxP
   function prewarm(spec) {
     const existing = servers.get(spec.key);
     if (existing && existing.alive) return existing;
+    if ((backoffUntil.get(spec.key) || 0) > Date.now()) return null;
     // Make room: drop idle processes for other configs first.
     if (servers.size >= maxProcesses) {
       const idle = [...servers.values()].filter(s => s.activeTurns === 0 && s.activeThreads.size === 0)
@@ -549,8 +552,13 @@ function createCodexWarmPool({ spawnFn, logTrace, idleMs = DEFAULT_IDLE_MS, maxP
     }
     const server = new CodexAppServer({ ...spec, spawnFn, logTrace: trace, requestTimeoutMs });
     servers.set(spec.key, server);
-    server.on('dead', () => { if (servers.get(spec.key) === server) servers.delete(spec.key); });
-    installExitHook();
+    server.on('dead', (reason) => {
+      if (servers.get(spec.key) === server) servers.delete(spec.key);
+      // Crashed, failed its start checks, or went unhealthy: no respawn loop.
+      if (!BENIGN_EXIT_REASONS.test(String(reason))) backoffUntil.set(spec.key, Date.now() + RESPAWN_BACKOFF_MS);
+    });
+    livePools.add(pool);
+    installHostExitHook();
     scheduleIdleSweep();
     trace('codex_warm_spawn', { key_hash: spec.key.slice(0, 12), command: spec.cmd, arg_count: spec.args.length });
     server.start().catch(() => {});
@@ -561,21 +569,30 @@ function createCodexWarmPool({ spawnFn, logTrace, idleMs = DEFAULT_IDLE_MS, maxP
     return new WarmCodexTurn({ server, logTrace: trace, ...options });
   }
 
+  /** A turn on this thread ran outside the warm process: unload any stale copy. */
+  function forgetThread(threadId) {
+    if (!threadId) return;
+    for (const server of servers.values()) server.forgetThread(threadId);
+  }
+
   function shutdown(reason = 'shutdown') {
     for (const server of servers.values()) server.kill(reason);
     servers.clear();
     if (idleTimer) { clearInterval(idleTimer); idleTimer = null; }
+    livePools.delete(pool);
   }
 
-  return {
+  pool = {
     getReady,
     prewarm,
     startTurn,
+    forgetThread,
     sweepIdle,
     shutdown,
     get size() { return servers.size; },
     _servers: servers,
   };
+  return pool;
 }
 
 module.exports = {

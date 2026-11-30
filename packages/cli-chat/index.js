@@ -2329,6 +2329,9 @@ function createChatModule(httpServer, io, userConfig = {}) {
           tracedCommand = `${spec.displayCommand || spec.cmd} app-server (warm)`;
         }
       }
+      // This turn advances the session outside the warm process: unload any
+      // copy a warm process holds so it re-reads the thread next time.
+      if (!warmTurn && existingSession && codexWarmPool) codexWarmPool.forgetThread(existingSession);
 
     } else if (provider === 'cursor') {
       const cursorSpec = getCursorAgentSpec();
