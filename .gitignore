@@ -3,6 +3,7 @@ node_modules/
 .next-dev/
 .next-e2e/
 .next-sn298/
+.next-bench/
 .turbo/
 *.tsbuildinfo
 .env.local
