@@ -330,4 +330,45 @@ describe("SN-359 Deep Work notebook cell tools", () => {
       else process.env.SMART_NOTES_VAULT = previousVault;
     }
   });
+
+  it("resolves a read-only workspace reveal and rejects invalid capabilities or missing targets before dispatch", async () => {
+    await seedNotebook();
+    const workspace = await resolveProjectWorkspace(request("read-only"));
+    const { capability } = issueWorkspaceCapability(request("read-only"), workspace);
+    const globals = globalThis as Record<string, unknown>;
+    const previousChannel = globals._smartNotesCompanionAppChannel;
+    const reveal = jest.fn().mockResolvedValue({
+      ok: true, path: "analysis.ipynb", opened: true, focused: true, cell: { id: "load", index: 1 },
+    });
+    globals._smartNotesCompanionAppChannel = { reveal };
+    try {
+      const post = (args: Record<string, unknown>) => postWorkspaceNotebook(new Request(
+        "http://smart-notes.test/api/workspace/notebook",
+        { method: "POST", body: JSON.stringify({ workspace: capability, path: "analysis.ipynb", operation: "cell_reveal", cellId: "load", ...args }) }
+      ));
+      const before = await fs.readFile(path.join(root, "analysis.ipynb"), "utf8");
+      for (const [args, code, status] of [
+        [{ workspace: `dwc_${"z".repeat(43)}` }, "INVALID_WORKSPACE_CAPABILITY", 403],
+        [{ path: "missing.ipynb" }, "FILE_NOT_FOUND", 404],
+        [{ cellId: "missing" }, "CELL_NOT_FOUND", 404],
+      ] as const) {
+        const response = await post(args);
+        expect(response.status).toBe(status);
+        expect(await response.json()).toMatchObject({ code });
+      }
+      expect(reveal).not.toHaveBeenCalled();
+
+      const response = await post({});
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, result: { opened: true, cell: { id: "load", index: 1 } } });
+      expect(reveal).toHaveBeenCalledWith({
+        workspaceRoot: workspace.realRoot,
+        path: "analysis.ipynb",
+        target: { kind: "cell", cellId: "load", cellIndex: 1 },
+      });
+      expect(await fs.readFile(path.join(root, "analysis.ipynb"), "utf8")).toBe(before);
+    } finally {
+      globals._smartNotesCompanionAppChannel = previousChannel;
+    }
+  });
 });

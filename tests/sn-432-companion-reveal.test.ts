@@ -157,7 +157,9 @@ describe("SN-432 open-then-scroll sequencing", () => {
     expect(companionRevealResultFromFollow("nb.html", target, { reason: null, cellFound: true, focus: { activeCellIndex: 3, activeCellId: "c3" } }))
       .toMatchObject({ ok: true, cell: { index: 3, id: "c3" } });
     expect(companionRevealResultFromFollow("nb.html", target, { reason: null, cellFound: false })).toMatchObject({ ok: false, code: "CELL_NOT_FOUND" });
-    expect(companionRevealResultFromFollow("nb.html", target, { reason: "typing", blocked: true })).toMatchObject({ ok: false, code: "JUPYTER_BLOCKED" });
+    expect(companionRevealResultFromFollow("nb.html", target, { reason: "unsaved edits", blocked: true })).toMatchObject({ ok: false, code: "JUPYTER_BLOCKED" });
+    expect(companionRevealResultFromFollow("nb.html", target, { reason: "typing", blocked: true, code: "OWNER_TYPING" }))
+      .toMatchObject({ ok: false, code: "OWNER_TYPING" });
   });
 });
 
@@ -181,6 +183,25 @@ describe("SN-432 reveal channel", () => {
     await expect(hidden).resolves.toMatchObject({ ok: false, code: "NO_VISIBLE_VIEW" });
     await expect(channel.reveal({ path: "a.html", target: {}, timeoutMs: 20 })).resolves.toMatchObject({ ok: false, code: "REVEAL_TIMEOUT" });
     await expect(createCompanionAppChannel({}).reveal({ path: "a.html" })).resolves.toMatchObject({ code: "CHANNEL_UNAVAILABLE" });
+  });
+
+  it("waits for the matching workspace when another visible window declines", async () => {
+    let requestId = "";
+    const emit = jest.fn((_event, data) => { requestId = data.requestId; });
+    const channel = createCompanionAppChannel({ io: { emit, sockets: { sockets: new Map([["first", {}], ["second", {}]]) } } });
+    const path = "workshop/analysis.ipynb";
+    const workspaceRoot = "C:/Projects/Workshop";
+    const target = { kind: "cell", cellId: "intro", cellIndex: 0 };
+    const pending = channel.reveal({ path, workspaceRoot, target });
+    expect(emit).toHaveBeenCalledWith("companion_reveal", expect.objectContaining({ path, workspaceRoot, target }));
+    channel.revealResult({ requestId, declined: true, reason: "WORKSPACE_NOT_OPEN" });
+    channel.revealResult({ requestId, result: { ok: true, path, opened: true, focused: true } });
+    await expect(pending).resolves.toMatchObject({ ok: true, opened: true });
+
+    const noWorkspace = channel.reveal({ path, workspaceRoot, target });
+    channel.revealResult({ requestId, declined: true, reason: "WORKSPACE_NOT_OPEN" });
+    channel.revealResult({ requestId, declined: true });
+    await expect(noWorkspace).resolves.toMatchObject({ ok: false, code: "WORKSPACE_NOT_OPEN" });
   });
 });
 

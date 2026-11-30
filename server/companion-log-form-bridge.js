@@ -35,6 +35,8 @@ const WORKSPACE_TOOLS = new Set([
   "workspace_cell_edit",
   "workspace_cell_reorder",
   "workspace_cell_delete",
+  // SN-432 navigation only: scroll the owner's open Deep Work Lab to a cell.
+  "workspace_cell_reveal",
   // The sole Deep Work execute tool; still capability-bound to /api/workspace.
   "jupyter_cell_run",
   // SN-409 capability-bound Git (/api/workspace/git). Fixed operations only;
@@ -117,6 +119,7 @@ const WORKSPACE_CELL_OPERATIONS = new Map([
   ["workspace_cell_edit", "cell_edit"],
   ["workspace_cell_reorder", "cell_reorder"],
   ["workspace_cell_delete", "cell_delete"],
+  ["workspace_cell_reveal", "cell_reveal"],
 ]);
 
 /**

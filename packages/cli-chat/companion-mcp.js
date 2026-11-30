@@ -68,6 +68,38 @@ const schemas = {
     properties: { workspace: { type: 'string' }, path: { type: 'string' }, expectedRevision: { type: 'string', description: 'The sha256 revision returned by the prior read or mutation.' }, cellType: { type: 'string', enum: ['markdown', 'code', 'raw'] }, source: { type: 'string' }, index: { type: 'integer' } },
     required: ['workspace', 'path', 'expectedRevision', 'cellType', 'source'],
   },
+  // SN-432 navigation-only reveal tools. Specific descriptions below too, so a
+  // model can discover them even when a persisted system prompt omits them.
+  page_reveal: {
+    properties: {
+      path: { type: 'string', description: 'Vault-relative page path, e.g. "Notebook/Section/page.html".' },
+      heading: { type: 'string', description: 'Rich-text page: heading text to scroll to (exact match preferred).' },
+      text: { type: 'string', description: 'Rich-text page: short snippet copied from page_get; scrolls to the block containing it.' },
+      blockIndex: { type: 'integer', minimum: 0, description: 'Rich-text page: zero-based top-level block index.' },
+      occurrence: { type: 'integer', minimum: 1, description: 'Which match to use when several blocks match (default 1).' },
+      cellId: { type: 'string', description: 'Jupyter page: cell id from jupyter_notebook_context.' },
+      cellIndex: { type: 'integer', minimum: 0, description: 'Jupyter page: zero-based cell index (when cellId is absent).' },
+      timeoutSeconds: { type: 'number', description: 'Wait budget for opening the page (default 20, max 60).' },
+    },
+    required: ['path'],
+    anyOf: ['heading', 'text', 'blockIndex', 'cellId', 'cellIndex'].map(locator => ({ required: [locator] })),
+  },
+  workspace_cell_reveal: {
+    properties: {
+      workspace: { type: 'string', description: 'Deep Work capability (bound automatically on Deep Work turns).' },
+      path: { type: 'string', description: 'Repository-relative .ipynb in this workspace.' },
+      cellId: { type: 'string', description: 'Cell id from workspace_notebook_context.' },
+      cellIndex: { type: 'integer', minimum: 0, description: 'Zero-based cell index (when cellId is absent).' },
+      timeoutSeconds: { type: 'number', description: 'Wait budget (default 20, max 60).' },
+    },
+    required: ['workspace', 'path'],
+    anyOf: [{ required: ['cellId'] }, { required: ['cellIndex'] }],
+  },
+};
+const REVEAL_ERRORS = 'If the reveal fails (OWNER_TYPING, CELL_NOT_FOUND, NO_VISIBLE_VIEW, *_TIMEOUT), report the error and describe the location in words.';
+const descriptions = {
+  page_reveal: `Show the owner a location: scroll their visible Smart Notes view to a block of a rich-text page ({ path, heading | text | blockIndex }) or a cell of a Jupyter page ({ path, cellId | cellIndex }), highlight it, and move the caret/active cell there. Opens the page first if it is not active. Navigation only; never edits. Use when the owner asks "show me"/"where is", not after every edit. ${REVEAL_ERRORS}`,
+  workspace_cell_reveal: `Show the owner a notebook cell in their open Deep Work JupyterLab. Pass the workspace capability, repository-relative .ipynb path, and cellId or zero-based cellIndex. The existing Lab activates the notebook if needed, then scrolls to and selects the cell. Switching away from unsaved edits returns JUPYTER_BLOCKED. Missing files return FILE_NOT_FOUND, and a closed workspace returns WORKSPACE_NOT_OPEN. ${REVEAL_ERRORS}`,
 };
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -128,7 +160,7 @@ async function handle(message) {
   } else if (message.method === 'tools/list') {
     reply(message.id, { tools: [...allowedTools].map(name => ({
       name,
-      description: `Smart Notes managed ${capability ? 'Deep Work workspace' : 'vault'} operation. Returns the bridge response as JSON.`,
+      description: descriptions[name] || `Smart Notes managed ${capability ? 'Deep Work workspace' : 'vault'} operation. Returns the bridge response as JSON.`,
       inputSchema: { type: 'object', ...schemas[name], additionalProperties: true },
     })) });
   } else if (message.method === 'tools/call') {

@@ -36,7 +36,12 @@ import {
 } from "@/lib/jupyter-focus";
 import type { JupyterCellRunPayload } from "@/server/jupyter/cell-run";
 import type { DeepWorkFollowRequest, DeepWorkFollowTarget } from "@/lib/deep-work-follow";
-import { COMPANION_REVEAL_PAGE_NOTEBOOK, companionRevealResultFromFollow, type CompanionRevealResult } from "@/lib/companion-reveal";
+import {
+  COMPANION_REVEAL_PAGE_NOTEBOOK,
+  companionRevealResultFromFollow,
+  type CompanionFrameReveal,
+  type CompanionRevealResult,
+} from "@/lib/companion-reveal";
 import { countRunningCompanionCommands, type CompanionCommandEntry } from "@/lib/companion-command-activity";
 import { CompanionCommandPanel } from "@/components/companion-command-panel";
 import {
@@ -145,8 +150,10 @@ export interface JupyterNotebookViewProps {
    * SN-432: Companion page_reveal — select and scroll to a cell of this page's
    * notebook in the already-mounted Lab frame (never a remount). The outcome is
    * reported once through onRevealResult; the shell owns the overall timeout.
+   * A Deep Work frame takes `workspacePath` (a workspace-relative .ipynb) and
+   * opens/activates that file inside its running Lab before revealing.
    */
-  externalReveal?: { requestId: string; cellId: string | null; cellIndex: number | null } | null;
+  externalReveal?: CompanionFrameReveal | null;
   onRevealResult?: (requestId: string, result: CompanionRevealResult) => void;
   followCompanion?: boolean;
   onFollowCompanionChange?: (enabled: boolean) => void;
@@ -482,7 +489,7 @@ export function JupyterNotebookView({
   // SN-432: Companion reveal. The bridge may still be attaching to a freshly
   // launched Lab, so re-post the same requestId until it answers; the bridge
   // queues follows, and only the first matching follow-result is reported.
-  const pendingRevealRef = React.useRef<{ requestId: string; cellId: string | null; cellIndex: number | null } | null>(null);
+  const pendingRevealRef = React.useRef<CompanionFrameReveal | null>(null);
   const onRevealResultRef = React.useRef(onRevealResult);
   onRevealResultRef.current = onRevealResult;
   const reportedRevealRef = React.useRef<string | null>(null);
@@ -494,11 +501,14 @@ export function JupyterNotebookView({
   }, []);
   React.useEffect(() => {
     if (!externalReveal || reportedRevealRef.current === externalReveal.requestId) return;
-    if (workspace) {
+    const revealPath = workspace ? externalReveal.workspacePath : COMPANION_REVEAL_PAGE_NOTEBOOK;
+    if (!revealPath || (!workspace && externalReveal.workspacePath)) {
       reportReveal(externalReveal.requestId, {
         ok: false,
         code: "UNSUPPORTED_PAGE",
-        error: "This page is showing a Deep Work folder, not its own notebook, so the cell was not revealed.",
+        error: workspace
+          ? "This page is showing a Deep Work folder, not its own notebook; use workspace_cell_reveal for its files."
+          : "This page shows its own notebook, not a Deep Work folder, so the workspace file was not revealed.",
       });
       return;
     }
@@ -518,17 +528,21 @@ export function JupyterNotebookView({
         source: JUPYTER_HOST_MESSAGE_SOURCE,
         version: JUPYTER_FOCUS_MESSAGE_VERSION,
         kind: "follow-companion",
-        path: COMPANION_REVEAL_PAGE_NOTEBOOK,
+        path: revealPath,
         cellId: externalReveal.cellId,
         cellIndex: externalReveal.cellIndex,
         requestId: externalReveal.requestId,
+        expiresAt: externalReveal.expiresAt,
         guardTyping: true,
         force: false,
       }, window.location.origin);
     };
     post();
     const timer = window.setInterval(post, 750);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      if (pendingRevealRef.current?.requestId === externalReveal.requestId) pendingRevealRef.current = null;
+    };
   }, [externalReveal, frameLoaded, reportReveal, state, workspace]);
 
   const dismissInlineSurface = React.useCallback(() => {
@@ -945,7 +959,11 @@ export function JupyterNotebookView({
         if (pendingReveal && typeof event.data.requestId === "string") {
           // SN-432: a Companion reveal answer goes back to Companion, not into the follow notice.
           if (event.data.requestId !== pendingReveal.requestId) return;
-          reportReveal(pendingReveal.requestId, companionRevealResultFromFollow(pagePath, { kind: "cell", cellId: pendingReveal.cellId, cellIndex: pendingReveal.cellIndex }, event.data));
+          reportReveal(pendingReveal.requestId, companionRevealResultFromFollow(
+            pendingReveal.workspacePath ?? pagePath,
+            { kind: "cell", cellId: pendingReveal.cellId, cellIndex: pendingReveal.cellIndex },
+            event.data
+          ));
           return;
         }
         if (typeof event.data.requestId === "string") return;

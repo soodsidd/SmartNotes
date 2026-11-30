@@ -295,6 +295,7 @@ describe("companion vault bridge", () => {
       "workspace_cell_edit",
       "workspace_cell_reorder",
       "workspace_cell_delete",
+      "workspace_cell_reveal",
     ];
     for (const tool of notebookTools) {
       expect(WORKSPACE_TOOLS.has(tool)).toBe(true);
@@ -346,6 +347,11 @@ describe("companion vault bridge", () => {
       body: { workspace, path: "old.py", destinationPath: "new.py" },
     });
     expect(workspaceToolRequest("jupyter_cell_edit", { path: "x" }, base)).toBeNull();
+    expect(workspaceToolRequest("workspace_cell_reveal", { workspace, path: "a.ipynb", cellIndex: 0, operation: "cell_delete" }, base)).toEqual({
+      endpoint: `${base}/api/workspace/notebook`,
+      method: "POST",
+      body: { workspace, path: "a.ipynb", cellIndex: 0, operation: "cell_reveal" },
+    });
     expect(workspaceToolRequest("jupyter_cell_run", { workspace, path: "a.ipynb", index: 0, turnId: "turn" }, base)).toEqual({
       endpoint: `${base}/api/workspace/notebook`,
       method: "POST",

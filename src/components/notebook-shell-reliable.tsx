@@ -166,9 +166,12 @@ import {
 } from "@/lib/deep-work-follow";
 import {
   COMPANION_REVEAL_TYPING_WINDOW_MS,
+  deepWorkRevealReadiness,
   parseCompanionRevealRequest,
   pollUntil,
   runCompanionReveal,
+  type CompanionFrameReveal,
+  type CompanionRevealCellTarget,
   type CompanionRevealResult,
 } from "@/lib/companion-reveal";
 import {
@@ -1401,7 +1404,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   // the handler (bound after openPage) runs open-then-scroll and answers.
   const companionRevealRef = React.useRef<((payload: unknown) => void) | null>(null);
   const [jupyterReveal, setJupyterReveal] = React.useState<
-    { requestId: string; pagePath: string; cellId: string | null; cellIndex: number | null } | null
+    (CompanionFrameReveal & { pagePath: string; workspaceRoot?: string }) | null
   >(null);
   const jupyterRevealWaitersRef = React.useRef(new Map<string, (result: CompanionRevealResult) => void>());
   const handleJupyterRevealResult = React.useCallback((requestId: string, result: CompanionRevealResult) => {
@@ -5092,6 +5095,31 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, []);
 
+  // Hand a reveal to the visible Jupyter frame and wait (bounded) for its answer.
+  const revealInJupyterFrame = (
+    frame: { pagePath: string; workspacePath: string | null; workspaceRoot?: string },
+    target: CompanionRevealCellTarget,
+    timeoutMs: number
+  ) => new Promise<CompanionRevealResult>((resolve) => {
+    const requestId = `reveal_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const waiters = jupyterRevealWaitersRef.current;
+    const finish = (result: CompanionRevealResult) => {
+      if (!waiters.has(requestId)) return;
+      waiters.delete(requestId);
+      window.clearTimeout(timer);
+      setJupyterReveal((current) => (current?.requestId === requestId ? null : current));
+      resolve(result);
+    };
+    const waitMs = Math.max(1, timeoutMs);
+    const timer = window.setTimeout(() => finish({
+      ok: false,
+      code: "JUPYTER_TIMEOUT",
+      error: "The JupyterLab frame did not become ready in time, so the cell was not revealed.",
+    }), waitMs);
+    waiters.set(requestId, finish);
+    setJupyterReveal({ ...frame, requestId, expiresAt: Date.now() + waitMs, cellId: target.cellId, cellIndex: target.cellIndex });
+  });
+
   companionRevealRef.current = (payload: unknown) => {
     const socket = socketRef.current;
     const requestId = payload && typeof payload === "object" ? (payload as { requestId?: unknown }).requestId : undefined;
@@ -5107,42 +5135,60 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       socket.emit("companion_reveal_result", { requestId, result: { ok: false, code: "INVALID_INPUT", error: "The reveal request was malformed." } });
       return;
     }
+    const ownerTyping = () => {
+      const active = document.activeElement;
+      const editable = active instanceof HTMLElement && (active.isContentEditable || active.matches("input, textarea, select"));
+      return editable && Date.now() - ownerKeyAtRef.current < COMPANION_REVEAL_TYPING_WINDOW_MS;
+    };
     void runCompanionReveal(request, {
       activePath: () => draftRef.current?.path ?? null,
-      ownerTyping: () => {
-        const active = typeof document !== "undefined" ? document.activeElement : null;
-        const editable = active instanceof HTMLElement && (active.isContentEditable || active.matches("input, textarea, select"));
-        return editable && Date.now() - ownerKeyAtRef.current < COMPANION_REVEAL_TYPING_WINDOW_MS;
-      },
+      ownerTyping,
       openPage: (path) => openPageRef.current(path),
       waitFor: (ready, timeoutMs) => pollUntil(ready, timeoutMs),
       editorReady: (path) => draftRef.current?.path === path && editorRef.current?.getPagePath() === path,
       revealBlock: (target, options) =>
         editorRef.current?.revealBlock(target, options) ??
         { ok: false, code: "EDITOR_TIMEOUT", error: "The page editor is not mounted." },
-      revealCell: (path, target, timeoutMs) => new Promise<CompanionRevealResult>((resolve) => {
+      revealCell: (path, target, timeoutMs) => {
         if (draftRef.current?.noteType !== "jupyter") {
-          resolve({ ok: false, code: "UNSUPPORTED_PAGE", error: `${path} is not open as a Jupyter page.` });
-          return;
+          return Promise.resolve({ ok: false, code: "UNSUPPORTED_PAGE", error: `${path} is not open as a Jupyter page.` });
         }
-        const waiters = jupyterRevealWaitersRef.current;
-        const finish = (result: CompanionRevealResult) => {
-          if (!waiters.has(request.requestId)) return;
-          waiters.delete(request.requestId);
-          window.clearTimeout(timer);
-          setJupyterReveal((current) => (current?.requestId === request.requestId ? null : current));
-          resolve(result);
-        };
-        const timer = window.setTimeout(() => finish({
-          ok: false,
-          code: "JUPYTER_TIMEOUT",
-          error: "The JupyterLab frame did not become ready in time, so the cell was not revealed.",
-        }), Math.max(1, timeoutMs));
-        waiters.set(request.requestId, finish);
-        setJupyterReveal({ requestId: request.requestId, pagePath: path, cellId: target.cellId, cellIndex: target.cellIndex });
-      }),
+        return revealInJupyterFrame({ pagePath: path, workspacePath: null }, target, timeoutMs);
+      },
+      revealWorkspaceCell: async (workspaceRoot, path, target, timeoutMs) => {
+        const readiness = () => deepWorkRevealReadiness({
+          deepWorkActive:
+            Boolean(activeDeepWorkWorkspace(projectWorkspaceRef.current, draftRef.current?.path ?? null)) ||
+            Boolean(activeBoundWorkspaceRef.current),
+          jupyterVisible: draftRef.current?.noteType === "jupyter",
+          sessionRootPath: workspaceSessionRef.current?.rootPath ?? null,
+          requestRoot: workspaceRoot,
+        });
+        const started = Date.now();
+        if (readiness() === "waiting") await pollUntil(() => readiness() !== "waiting", timeoutMs);
+        const state = readiness();
+        if (state === "waiting") {
+          return { ok: false, code: "JUPYTER_TIMEOUT", error: "The Deep Work JupyterLab session did not become ready in time, so the cell was not revealed." };
+        }
+        if (state === "not-open") {
+          return { ok: false, code: "WORKSPACE_NOT_OPEN", error: "This window does not have that Deep Work folder open in JupyterLab." };
+        }
+        if (ownerTyping()) {
+          return { ok: false, code: "OWNER_TYPING", error: "The owner is typing, so the view was not moved." };
+        }
+        return revealInJupyterFrame(
+          { pagePath: draftRef.current?.path ?? "", workspacePath: path, workspaceRoot },
+          target,
+          Math.max(1, timeoutMs - (Date.now() - started))
+        );
+      },
       now: () => Date.now(),
     }).then((result) => {
+      // A window without the requested Deep Work Lab declines, so a window that has it can still answer.
+      if (!result.ok && result.code === "WORKSPACE_NOT_OPEN") {
+        socket.emit("companion_reveal_result", { requestId: request.requestId, declined: true, reason: "WORKSPACE_NOT_OPEN" });
+        return;
+      }
       socket.emit("companion_reveal_result", { requestId: request.requestId, result: result.ok ? { ...result, path: request.path } : result });
     });
   };
@@ -8539,7 +8585,13 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
                         externalConflict={visible && activeProjectWorkspace ? workspaceDocumentConflict : null}
                         externalRun={visible && activeProjectWorkspace ? workspaceCellRun : null}
                         externalFollow={visible && activeProjectWorkspace ? workspaceFollow : null}
-                        externalReveal={visible && jupyterReveal?.pagePath === entry.pagePath ? jupyterReveal : null}
+                        externalReveal={
+                          visible && jupyterReveal &&
+                          jupyterReveal.pagePath === entry.pagePath &&
+                          (!jupyterReveal.workspaceRoot || sameDeepWorkRootPath(jupyterReveal.workspaceRoot, entry.workspace?.rootPath))
+                            ? jupyterReveal
+                            : null
+                        }
                         onRevealResult={handleJupyterRevealResult}
                         followCompanion={followCompanion}
                         onFollowCompanionChange={visible && activeProjectWorkspace ? setFollowCompanion : undefined}

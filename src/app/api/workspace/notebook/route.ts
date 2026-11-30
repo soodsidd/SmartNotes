@@ -10,6 +10,7 @@ import {
   workspaceRequestFromValue,
   workspaceStorePathFromRequest,
 } from "@/server/jupyter/workspace-request";
+import { revealWorkspaceCell } from "@/server/vault/companion-reveal";
 import { toErrorResponse, VaultError } from "@/server/vault/errors";
 
 export const dynamic = "force-dynamic";
@@ -42,6 +43,12 @@ export async function POST(request: Request) {
   try {
     const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
     const { workspace, path, expectedRevision, operation, ...args } = body;
+    if (operation === "cell_reveal") {
+      // SN-432 workspace_cell_reveal: navigation only, so read-only workspaces
+      // may use it; the capability is resolved exactly as for workspace_cell_*.
+      const result = await revealWorkspaceCell(workspaceRequestFromValue(workspace), { ...args, path });
+      return NextResponse.json({ ok: true, result });
+    }
     if (operation === "cell_run") {
       if (typeof path !== "string" || !path.trim()) throw new VaultError("INVALID_INPUT", '"path" is required.');
       if (args.index !== undefined && !Number.isInteger(args.index)) throw new VaultError("INVALID_INPUT", '"index" must be an integer.');

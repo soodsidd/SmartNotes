@@ -57,18 +57,37 @@ function createCompanionAppChannel({ io, timeoutMs = DEFAULT_DELIVER_TIMEOUT_MS 
 
   // SN-432: Companion view reveal. Same broadcast transport as app_send, but
   // each client answers with an outcome instead of a bare ack. A hidden tab
-  // answers { declined: true }; the first visible client's outcome (success
-  // or a real error) settles the request. Navigation only: nothing is queued.
+  // answers { declined: true }; a visible window without the requested Deep
+  // Work Lab answers { declined: true, reason: "WORKSPACE_NOT_OPEN" }. The
+  // first real outcome (success or error) settles the request; once every
+  // connected window has declined it settles early. Navigation only.
   const reveals = new Map();
 
-  function reveal({ path, target, timeoutMs: overrideTimeout } = {}) {
+  function connectedClientCount() {
+    try {
+      const size = io.sockets && io.sockets.sockets && io.sockets.sockets.size;
+      return Number.isInteger(size) ? size : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function declinedResult(entry) {
+    return entry.workspaceNotOpen > 0
+      ? { ok: false, code: "WORKSPACE_NOT_OPEN", error: "No visible Smart Notes window has this Deep Work folder open in JupyterLab, so nothing was scrolled. Ask the owner to open it." }
+      : { ok: false, code: "NO_VISIBLE_VIEW", error: "No Smart Notes window is visible, so nothing was scrolled. Ask the owner to bring Smart Notes to the front." };
+  }
+
+  function reveal({ path, target, timeoutMs: overrideTimeout, workspaceRoot } = {}) {
     if (!io || typeof io.emit !== "function") {
       return Promise.resolve({ ok: false, code: "CHANNEL_UNAVAILABLE", error: "The Companion view channel is not available on this server." });
     }
+    const expected = connectedClientCount();
+    if (expected === 0) return Promise.resolve(declinedResult({ workspaceNotOpen: 0 }));
     const requestId = `r_${Date.now().toString(36)}_${(++counter).toString(36)}`;
     const windowMs = Math.min(MAX_REVEAL_TIMEOUT_MS, Math.max(1, overrideTimeout || DEFAULT_REVEAL_TIMEOUT_MS));
     return new Promise((resolve) => {
-      const entry = { declined: 0, timer: null };
+      const entry = { declines: new Set(), workspaceNotOpen: 0, expected, timer: null };
       entry.settle = (result) => {
         if (!reveals.has(requestId)) return;
         reveals.delete(requestId);
@@ -76,22 +95,32 @@ function createCompanionAppChannel({ io, timeoutMs = DEFAULT_DELIVER_TIMEOUT_MS 
         resolve(result);
       };
       reveals.set(requestId, entry);
-      entry.timer = setTimeout(() => entry.settle(entry.declined > 0
-        ? { ok: false, code: "NO_VISIBLE_VIEW", error: "No Smart Notes window is visible, so nothing was scrolled. Ask the owner to bring Smart Notes to the front." }
+      entry.timer = setTimeout(() => entry.settle(expected === null && entry.declines.size > 0
+        ? declinedResult(entry)
         : { ok: false, code: "REVEAL_TIMEOUT", error: `No Smart Notes window finished the reveal within ${Math.round(windowMs / 1000)}s.` }), windowMs);
       if (typeof entry.timer?.unref === "function") entry.timer.unref();
       // The client gets a slightly shorter budget so its own timeout (with the
       // phase it was waiting on) wins over the generic server timeout.
-      io.emit("companion_reveal", { requestId, path, target, timeoutMs: Math.max(1, windowMs - 1000) });
+      io.emit("companion_reveal", {
+        requestId,
+        path,
+        target,
+        ...(typeof workspaceRoot === "string" && workspaceRoot ? { workspaceRoot } : {}),
+        timeoutMs: Math.max(1, windowMs - 1000),
+      });
     });
   }
 
-  function revealResult(payload) {
+  function revealResult(payload, socketId) {
     if (!payload || typeof payload.requestId !== "string") return;
     const entry = reveals.get(payload.requestId);
     if (!entry) return;
     if (payload.declined === true) {
-      entry.declined += 1;
+      const id = socketId ?? Symbol();
+      if (entry.declines.has(id)) return;
+      entry.declines.add(id);
+      if (payload.reason === "WORKSPACE_NOT_OPEN") entry.workspaceNotOpen += 1;
+      if (entry.expected && entry.declines.size >= entry.expected) entry.settle(declinedResult(entry));
       return;
     }
     const result = payload.result && typeof payload.result === "object" ? payload.result : null;
@@ -107,7 +136,7 @@ function createCompanionAppChannel({ io, timeoutMs = DEFAULT_DELIVER_TIMEOUT_MS 
         ack(payload.deliveryId, socket.id);
       }
     });
-    socket.on("companion_reveal_result", revealResult);
+    socket.on("companion_reveal_result", (payload) => revealResult(payload, socket.id));
   }
 
   return { deliver, ack, attach, reveal, revealResult };

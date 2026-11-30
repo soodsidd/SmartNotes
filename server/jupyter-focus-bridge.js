@@ -674,7 +674,7 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
     if (typeof message.cellId === 'string' && message.cellId) {
       index = widgets.findIndex((widget) => widget && widget.model && widget.model.id === message.cellId);
     }
-    if (index < 0 && Number.isInteger(message.cellIndex) && message.cellIndex >= 0) {
+    if (index < 0 && (!strict || !message.cellId) && Number.isInteger(message.cellIndex) && message.cellIndex >= 0) {
       index = strict
         ? (message.cellIndex < widgets.length ? message.cellIndex : -1)
         : Math.min(message.cellIndex, widgets.length - 1);
@@ -694,18 +694,40 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
   // the active cell while the owner is typing.
   const OWNER_TYPING_WINDOW_MS = 1500;
   let lastOwnerKeyAt = 0;
+  const receivedReveals = new Set();
+
+  const waitForReveal = async (work, expiresAt) => {
+    let timer;
+    try {
+      return await Promise.race([
+        work,
+        new Promise((_, reject) => {
+          timer = window.setTimeout(() => reject(new Error('Reveal timed out')), Math.max(0, expiresAt - Date.now()));
+        })
+      ]);
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
 
   const followCompanion = async (app, message) => {
     const path = normalizeWorkspacePath(message && message.path);
     if (!path) return;
     const requestId = typeof message.requestId === 'string' && message.requestId.length <= 200 ? message.requestId : null;
+    const expiresAt = Number.isFinite(message.expiresAt) ? message.expiresAt : Date.now() + 5_000;
+    const ownerTyping = () => requestId && message.guardTyping && Date.now() - lastOwnerKeyAt < OWNER_TYPING_WINDOW_MS;
+    const typingReason = 'The owner is typing in JupyterLab, so Companion stopped the reveal.';
     let parts = currentParts(app);
     let reason = null;
+    let code = null;
     let blocked = false;
     let cellFound = null;
-    if (requestId && message.guardTyping && Date.now() - lastOwnerKeyAt < OWNER_TYPING_WINDOW_MS) {
+    let switched = false;
+    if (requestId && Date.now() >= expiresAt) return;
+    if (ownerTyping()) {
       blocked = true;
-      reason = 'The owner is typing in JupyterLab, so the view was not moved.';
+      code = 'OWNER_TYPING';
+      reason = typingReason;
     } else if (parts.workspacePath !== path) {
       const model = parts.widget && parts.widget.context && parts.widget.context.model;
       if (!message.force && model && model.dirty && hasUnsavedCellEdits(parts)) {
@@ -715,9 +737,14 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
         reason = 'JupyterLab commands are unavailable, so the view could not follow Companion.';
       } else {
         try {
-          const widget = await app.commands.execute('docmanager:open', { path });
-          if (widget && widget.context && widget.context.ready) await widget.context.ready;
-          if (widget && widget.revealed) await widget.revealed;
+          // Opens the file in this Lab, or activates its existing tab; the
+          // frame, server, and kernel sessions are untouched.
+          const opened = app.commands.execute('docmanager:open', { path });
+          const widget = requestId ? await waitForReveal(opened, expiresAt) : await opened;
+          const ready = Promise.all([widget?.context?.ready, widget?.revealed]);
+          if (requestId) await waitForReveal(ready, expiresAt);
+          else await ready;
+          switched = Boolean(widget);
         } catch {
           reason = 'JupyterLab could not open ' + path + ' to follow Companion.';
         }
@@ -729,17 +756,25 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
       // model has loaded; a strict reveal waits for the cells before judging.
       if (requestId && parts.workspacePath === path && parts.widget) {
         try {
-          if (parts.widget.context && parts.widget.context.ready) await parts.widget.context.ready;
-          if (parts.widget.revealed) await parts.widget.revealed;
+          await waitForReveal(Promise.all([parts.widget.context?.ready, parts.widget.revealed]), expiresAt);
         } catch {}
-        for (let attempt = 0; attempt < 50; attempt += 1) {
+        while (Date.now() < expiresAt && !ownerTyping()) {
           parts = currentParts(app);
+          if (parts.workspacePath !== path) break;
           if (parts.isNotebook && parts.content && Array.isArray(parts.content.widgets) && parts.content.widgets.length) break;
-          await new Promise((resolve) => window.setTimeout(resolve, 100));
+          await new Promise((resolve) => window.setTimeout(resolve, Math.min(100, expiresAt - Date.now())));
         }
       }
-      if (parts.workspacePath === path && parts.isNotebook) cellFound = await revealCell(parts.content, message, Boolean(requestId));
-      else if (requestId) reason = 'JupyterLab did not open ' + path + ' as a notebook.';
+      if (requestId && Date.now() >= expiresAt) return;
+      if (ownerTyping()) {
+        blocked = true;
+        code = 'OWNER_TYPING';
+        reason = typingReason;
+      } else if (parts.workspacePath === path && parts.isNotebook) {
+        cellFound = await revealCell(parts.content, message, Boolean(requestId));
+      } else if (requestId) {
+        reason = 'JupyterLab did not open ' + path + ' as a notebook.';
+      }
     }
     post({
       source: SOURCE,
@@ -747,10 +782,12 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
       kind: 'follow-result',
       requestId,
       cellFound,
+      switched,
       path,
       cellId: typeof message.cellId === 'string' ? message.cellId : null,
       cellIndex: Number.isInteger(message.cellIndex) ? message.cellIndex : null,
       blocked,
+      code,
       reason,
       focus: focusSnapshot(app)
     });
@@ -1080,7 +1117,14 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
       else if (message.kind === 'command' && (message.command === 'reload-document' || message.command === 'close-removed-document')) void enqueueHostWork(() => dispatchCommand(app, message));
       else if (message.kind === 'command') void dispatchCommand(app, message);
       else if (message.kind === 'cell-run-update') void enqueueHostWork(() => applyCellRunUpdate(app, message));
-      else if (message.kind === 'follow-companion') void enqueueHostWork(() => followCompanion(app, message));
+      else if (message.kind === 'follow-companion') {
+        if (typeof message.requestId === 'string') {
+          if (receivedReveals.has(message.requestId)) return;
+          receivedReveals.add(message.requestId);
+          if (receivedReveals.size > 100) receivedReveals.delete(receivedReveals.values().next().value);
+        }
+        void enqueueHostWork(() => followCompanion(app, message));
+      }
     };
     document.addEventListener('contextmenu', onContextMenu, true);
     document.addEventListener('scroll', onScroll, true);

@@ -13,6 +13,8 @@
 // testable without a DOM editor or a live Lab frame.
 // ---------------------------------------------------------------------------
 
+import { sameDeepWorkRootPath } from "@/lib/deep-work-refresh";
+
 export type CompanionRevealBlockTarget = {
   kind: "block";
   /** Heading text: exact (case/whitespace-insensitive) match first, then a contains match. */
@@ -38,6 +40,12 @@ export interface CompanionRevealRequest {
   path: string;
   target: CompanionRevealTarget;
   timeoutMs: number;
+  /**
+   * SN-432 Deep Work: real root of the capability's workspace. When set, `path`
+   * is a workspace-relative .ipynb inside the owner's open Deep Work Lab rather
+   * than a vault page, and no page is opened.
+   */
+  workspaceRoot?: string;
 }
 
 export type CompanionRevealErrorCode =
@@ -49,6 +57,7 @@ export type CompanionRevealErrorCode =
   | "CELL_NOT_FOUND"
   | "JUPYTER_TIMEOUT"
   | "JUPYTER_BLOCKED"
+  | "WORKSPACE_NOT_OPEN"
   | "UNSUPPORTED_PAGE";
 
 export type CompanionRevealResult =
@@ -63,6 +72,15 @@ export type CompanionRevealResult =
       cell?: { index: number | null; id: string | null };
     }
   | { ok: false; code: CompanionRevealErrorCode | string; error: string };
+
+/** A reveal handed to a mounted Jupyter frame (SN-432). `workspacePath` only for Deep Work frames. */
+export interface CompanionFrameReveal {
+  requestId: string;
+  expiresAt: number;
+  cellId: string | null;
+  cellIndex: number | null;
+  workspacePath?: string | null;
+}
 
 /** A page-owned Lab session is rooted at the page's .jupyter folder; mirrors JUPYTER_NOTEBOOK_FILE_NAME. */
 export const COMPANION_REVEAL_PAGE_NOTEBOOK = "notebook.ipynb";
@@ -131,7 +149,11 @@ export function parseCompanionRevealRequest(value: unknown): CompanionRevealRequ
   const timeoutMs = typeof value.timeoutMs === "number" && Number.isFinite(value.timeoutMs)
     ? Math.min(COMPANION_REVEAL_MAX_TIMEOUT_MS, Math.max(1, Math.round(value.timeoutMs)))
     : 15_000;
-  return { requestId, path, target, timeoutMs };
+  const workspaceRoot = typeof value.workspaceRoot === "string" && value.workspaceRoot && value.workspaceRoot.length <= 4096
+    ? value.workspaceRoot
+    : null;
+  if (workspaceRoot && target.kind !== "cell") return null;
+  return { requestId, path, target, timeoutMs, ...(workspaceRoot ? { workspaceRoot } : {}) };
 }
 
 // ---- Block resolution (rich-text pages) -----------------------------------
@@ -207,6 +229,16 @@ export interface CompanionRevealDeps {
   revealBlock: (target: CompanionRevealBlockTarget, options: { focus: boolean }) => CompanionRevealResult;
   /** Ask the visible Jupyter frame to reveal a cell; resolves with its outcome or a timeout error. */
   revealCell: (path: string, target: CompanionRevealCellTarget, timeoutMs: number) => Promise<CompanionRevealResult>;
+  /**
+   * SN-432 Deep Work: ask the open Deep Work Lab rooted at `workspaceRoot` to
+   * open/activate `path` in place (no remount) and reveal the cell.
+   */
+  revealWorkspaceCell: (
+    workspaceRoot: string,
+    path: string,
+    target: CompanionRevealCellTarget,
+    timeoutMs: number
+  ) => Promise<CompanionRevealResult>;
   now: () => number;
 }
 
@@ -225,6 +257,12 @@ export async function runCompanionReveal(
 ): Promise<CompanionRevealResult> {
   const deadline = deps.now() + request.timeoutMs;
   const remaining = () => Math.max(0, deadline - deps.now());
+
+  if (request.workspaceRoot) {
+    // Deep Work: the Lab owns which file is active; never navigate pages.
+    if (request.target.kind !== "cell") return fail("UNSUPPORTED_PAGE", "Deep Work reveals target a notebook cell.");
+    return deps.revealWorkspaceCell(request.workspaceRoot, request.path, request.target, remaining());
+  }
 
   if (deps.ownerTyping()) {
     return fail("OWNER_TYPING", "The owner is typing, so the view was not moved. Mention the location in your reply instead, or try again later.");
@@ -275,13 +313,40 @@ export function pollUntil(ready: () => boolean, timeoutMs: number, intervalMs = 
   });
 }
 
+/**
+ * SN-432 Deep Work: can this window take a workspace reveal? Only a window
+ * whose visible Jupyter surface is the Deep Work Lab with a live session
+ * rooted at the capability's folder qualifies ("ready"). A Deep Work surface
+ * whose session root has not resolved yet is "waiting"; anything else is
+ * "not-open", which the window reports as a decline so another window can win.
+ */
+export function deepWorkRevealReadiness(input: {
+  deepWorkActive: boolean;
+  jupyterVisible: boolean;
+  sessionRootPath: string | null | undefined;
+  requestRoot: string;
+}): "ready" | "waiting" | "not-open" {
+  if (!input.deepWorkActive || !input.jupyterVisible) return "not-open";
+  if (!input.sessionRootPath) return "waiting";
+  return sameDeepWorkRootPath(input.sessionRootPath, input.requestRoot) ? "ready" : "not-open";
+}
+
 /** Map a Jupyter bridge `follow-result` for a reveal request onto a reveal result. */
 export function companionRevealResultFromFollow(
   path: string,
   target: CompanionRevealCellTarget,
-  data: { reason?: unknown; blocked?: unknown; cellFound?: unknown; focus?: { activeCellIndex?: unknown; activeCellId?: unknown } | null }
+  data: {
+    reason?: unknown;
+    blocked?: unknown;
+    code?: unknown;
+    cellFound?: unknown;
+    /** SN-432: the bridge switched Lab to another document before revealing. */
+    switched?: unknown;
+    focus?: { activeCellIndex?: unknown; activeCellId?: unknown } | null;
+  }
 ): CompanionRevealResult {
   const reason = typeof data.reason === "string" && data.reason ? data.reason.slice(0, 600) : null;
+  if (data.code === "OWNER_TYPING" && reason) return fail("OWNER_TYPING", reason);
   if (reason) return fail(data.blocked === true ? "JUPYTER_BLOCKED" : "JUPYTER_TIMEOUT", reason);
   if (data.cellFound !== true) {
     const label = target.cellId ? `id ${target.cellId}` : `index ${target.cellIndex}`;
@@ -289,7 +354,7 @@ export function companionRevealResultFromFollow(
   }
   const focusIndex = data.focus && Number.isInteger(data.focus.activeCellIndex) ? data.focus.activeCellIndex as number : target.cellIndex;
   const focusId = data.focus && typeof data.focus.activeCellId === "string" ? data.focus.activeCellId : target.cellId;
-  return { ok: true, path, opened: false, focused: true, cell: { index: focusIndex ?? null, id: focusId ?? null } };
+  return { ok: true, path, opened: data.switched === true, focused: true, cell: { index: focusIndex ?? null, id: focusId ?? null } };
 }
 
 /** Minimal shape of a ProseMirror doc for block collection (keeps this module DOM/editor free). */

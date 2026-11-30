@@ -67,6 +67,15 @@ describe('SN-399 Codex stdio MCP bridge', () => {
     expect(tools.find((tool: any) => tool.name === 'workspace_source_delete').inputSchema.required).toContain('confirmPath');
     expect(tools.find((tool: any) => tool.name === 'workspace_source_move').inputSchema.required).toEqual(['workspace', 'path', 'destinationPath', 'expectedRevision']);
     expect(tools.find((tool: any) => tool.name === 'workspace_cell_create').inputSchema.required).toContain('expectedRevision');
+    const reveal = tools.find((tool: any) => tool.name === 'workspace_cell_reveal');
+    expect(reveal.description).toContain('Deep Work JupyterLab');
+    expect(reveal.inputSchema).toMatchObject({
+      required: ['workspace', 'path'],
+      properties: {
+        workspace: { type: 'string' }, path: { type: 'string' },
+        cellId: { type: 'string' }, cellIndex: { type: 'integer', minimum: 0 },
+      },
+    });
     expect(ALLOWED_TOOLS.has('page_get')).toBe(true);
 
     const deniedVault = await request('tools/call', { name: 'page_children', arguments: { workspace: capability, path: 'x' } });
@@ -104,9 +113,27 @@ describe('SN-399 Codex stdio MCP bridge', () => {
       pending.get(response.id)?.(response);
       pending.delete(response.id);
     });
-    const denied = await request('tools/call', { name: 'workspace_source_list', arguments: { workspace: other } });
+    const denied = await request('tools/call', {
+      name: 'workspace_cell_reveal', arguments: { workspace: other, path: 'demo.ipynb', cellIndex: 0 },
+    });
     expect(JSON.parse(denied.result.content[0].text).code).toBe('WORKSPACE_CAPABILITY_MISMATCH');
     expect(invoked).toHaveLength(0);
+  });
+});
+
+it('advertises vault page reveal selectors and usage over MCP', () => {
+  const { execFileSync } = require('node:child_process');
+  const input = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n';
+  const { result } = JSON.parse(execFileSync(process.execPath, [script, os.tmpdir()], { input, encoding: 'utf8' }));
+  const reveal = result.tools.find((tool: any) => tool.name === 'page_reveal');
+  expect(reveal.description).toContain('scroll');
+  expect(reveal.inputSchema).toMatchObject({
+    required: ['path'],
+    properties: {
+      path: { type: 'string' }, heading: { type: 'string' }, text: { type: 'string' },
+      blockIndex: { type: 'integer', minimum: 0 }, cellId: { type: 'string' },
+      cellIndex: { type: 'integer', minimum: 0 },
+    },
   });
 });
 

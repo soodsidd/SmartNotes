@@ -458,6 +458,23 @@ describe("AI page context contract", () => {
 // ─── buildSmartNotesOperatingContext ────────────────────────────────────────
 
 describe("buildSmartNotesOperatingContext", () => {
+  it("injects reveal usage independently of the configured agent prompt", () => {
+    const page = { title: "Notebook", path: "Notes/Notebook.html" };
+    const vaultContext = buildSmartNotesOperatingContext(page);
+    expect(vaultContext).toContain("page_reveal { path, heading | text | blockIndex }");
+    expect(vaultContext).toContain("{ path, cellId | cellIndex }");
+    expect(vaultContext).not.toContain("workspace_cell_reveal");
+
+    const workspace = { rootPath: "C:/Projects/Workshop", requestedAccess: "read-only" as const };
+    const context = buildSmartNotesOperatingContext({
+      ...page, projectWorkspace: { ...workspace, capability: "dwc_reveal_test" },
+    });
+    expect(context).toContain('"tool": "workspace_cell_reveal"');
+    expect(context).toContain('"workspace": "dwc_reveal_test"');
+    expect(context).toContain('"cellIndex"');
+    expect(buildSmartNotesOperatingContext({ ...page, projectWorkspace: workspace })).not.toContain("workspace_cell_reveal");
+  });
+
   it("gives the provider the active note path and API handle", () => {
     const context = buildSmartNotesOperatingContext({
       title: "Strength Training Reference Plan",

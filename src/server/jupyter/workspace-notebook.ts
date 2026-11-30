@@ -310,6 +310,37 @@ export async function readWorkspaceNotebookCellForRun(
 }
 
 /**
+ * SN-432: resolve a cell selector for a Companion Deep Work reveal
+ * (`workspace_cell_reveal`). Read-only, through the same workspace path policy
+ * as the cell tools. A missing file is FILE_NOT_FOUND; a missing cell keeps
+ * CELL_NOT_FOUND from the shared selector.
+ */
+export async function resolveWorkspaceNotebookCellForReveal(
+  request: ProjectWorkspaceRequest,
+  relativePath: unknown,
+  selector: { index?: number; cellId?: string }
+) {
+  let resolved: Awaited<ReturnType<typeof resolveNotebookFile>>;
+  try {
+    resolved = await resolveNotebookFile(request, relativePath);
+  } catch (error) {
+    if (error instanceof VaultError && error.code === "WORKSPACE_FILE_MISSING") {
+      throw new VaultError("FILE_NOT_FOUND", `${String(relativePath)} does not exist in this workspace, so nothing was scrolled.`, 404);
+    }
+    throw error;
+  }
+  const notebook = parseNotebook(await fs.readFile(resolved.absolutePath));
+  const index = resolveCellSelector(notebook.cells, selector, { required: true }) as number;
+  return {
+    path: resolved.relativePath,
+    rootPath: resolved.workspace.realRoot,
+    index,
+    cellId: normalizeCellId(notebook.cells[index].id),
+    cellCount: notebook.cells.length,
+  };
+}
+
+/**
  * SN-381: save one finished Companion run into the cell that executed it.
  *
  * The write is scoped to that cell's `outputs` and `execution_count`; every
