@@ -26,6 +26,14 @@ interface FakeCell {
 
 function fakeNotebook(path: string, disk: FakeCell[], metadata: Record<string, unknown> = {}) {
   const document = { dirty: false, getMetadata: (key: string) => metadata[key] };
+  const listeners = new Set<(sender: unknown, message: unknown) => void>();
+  const sessionContext = {
+    session: { kernel: { id: "kernel-1" } },
+    iopubMessage: {
+      connect: (listener: (sender: unknown, message: unknown) => void) => listeners.add(listener),
+      disconnect: (listener: (sender: unknown, message: unknown) => void) => listeners.delete(listener),
+    },
+  };
   const build = (cells: FakeCell[]) =>
     cells.map((cell) => {
       const state = { ...cell, outputs: [...cell.outputs] };
@@ -53,6 +61,14 @@ function fakeNotebook(path: string, disk: FakeCell[], metadata: Record<string, u
         type: state.type ?? "code",
         mimeType: "text/plain",
         executionState: "idle",
+        executionCount: null as number | null,
+        trusted: false,
+        outputs: {
+          clear: () => sharedModel.setOutputs([]),
+          add: (output: Output) => sharedModel.setOutputs([...state.outputs, output]),
+          toJSON: () => [...state.outputs],
+          fromJSON: (outputs: Output[]) => sharedModel.setOutputs(outputs),
+        },
         sharedModel,
         toJSON: () => ({ id: state.id, cell_type: state.type ?? "code", source: state.source, metadata: {}, outputs: state.outputs, execution_count: state.execution_count }),
       };
@@ -77,9 +93,18 @@ function fakeNotebook(path: string, disk: FakeCell[], metadata: Record<string, u
   const context = {
     path,
     model: document,
+    sessionContext,
     ready: Promise.resolve(),
     revert: jest.fn(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
+      // Like ipywidgets' WidgetRenderer: disposing a view blanks model_id in
+      // the output's own data object, in place.
+      for (const { state } of cells) {
+        for (const output of state.outputs as Array<{ data?: Record<string, { model_id?: string }> }>) {
+          const view = output.data?.["application/vnd.jupyter.widget-view+json"];
+          if (view) view.model_id = "";
+        }
+      }
       cells = build(disk);
       content.activeCellIndex = 0; // a reload resets Lab's active cell
       scroller.scrollTop = 0;
@@ -106,6 +131,7 @@ function fakeNotebook(path: string, disk: FakeCell[], metadata: Record<string, u
     document,
     cell: (index: number) => cells[index].state,
     model: (index: number) => cells[index].model,
+    iopub: (message: unknown) => listeners.forEach((listener) => listener(sessionContext, message)),
     setDisk: (next: FakeCell[]) => {
       disk = next;
     },
@@ -151,6 +177,17 @@ describe("SN-381 Companion cell runs in the open JupyterLab notebook", () => {
 
   const notices = () => posted.filter((entry) => entry.source === FRAME && entry.kind === "cell-run-update-result");
 
+  function iopub(type: string, content: Record<string, unknown>, target: Record<string, unknown> = {}) {
+    lab.iopub({
+      header: { msg_type: type },
+      parent_header: {
+        username: "smart-notes-companion",
+        smart_notes_cell_run: JSON.stringify({ runId: "run-1", path: "analysis.ipynb", ...run().cell, ...target }),
+      },
+      content,
+    });
+  }
+
   beforeEach(async () => {
     posted = [];
     jest.spyOn(window, "postMessage").mockImplementation(((data: Record<string, any>) => {
@@ -166,6 +203,50 @@ describe("SN-381 Companion cell runs in the open JupyterLab notebook", () => {
     window.dispatchEvent(new Event("pagehide"));
     delete (window as unknown as Record<string, unknown>).jupyterapp;
     jest.restoreAllMocks();
+  });
+
+  it("attaches the kernel's widget view to the exact saved cell and preserves it when the tool finishes", async () => {
+    const data = {
+      "text/plain": "VBox(children=(HBox(),))",
+      "application/vnd.jupyter.widget-view+json": { model_id: "widget-1", version_major: 2, version_minor: 0 },
+    };
+    iopub("execute_input", { execution_count: 3 }, { path: "other.ipynb" });
+    iopub("execute_input", { execution_count: 3 }, { sourceRevision: cellSourceRevision("different source") });
+    await settle();
+    expect(lab.cell(1).outputs).toEqual(CELLS[1].outputs);
+    expect(lab.model(1).trusted).toBe(false);
+
+    iopub("execute_input", { execution_count: 3 });
+    iopub("display_data", { data, metadata: {}, transient: { display_id: "display-1" } });
+    iopub("comm_msg", { data: { state: { value: "tick 2" } } }, { runId: "another-run" });
+    iopub("status", { execution_state: "idle" });
+    send({ kind: "cell-run-update", path: "analysis.ipynb", run: run({
+      executionCount: 3, stillRunning: false, hasWidgetOutput: true, result: { text: data["text/plain"] },
+      persistence: { status: "pending" },
+    }) });
+    await settle();
+    expect(lab.model(1)).toMatchObject({ trusted: true, executionState: "idle", executionCount: 3 });
+    expect(lab.cell(1).outputs).toEqual([{ output_type: "display_data", data, metadata: {} }]);
+    expect(lab.cell(0)).toEqual(CELLS[0]);
+  });
+
+  it("waits for Lab's IOPub delivery before reconciling a saved widget and restores trust only on its cell", async () => {
+    const output = { output_type: "display_data", metadata: {}, data: { "application/vnd.jupyter.widget-view+json": { model_id: "widget-1" } } };
+    lab.setDisk([CELLS[0], { ...CELLS[1], execution_count: 3, outputs: [output] }]);
+    send({ kind: "cell-run-update", path: "analysis.ipynb", run: run({
+      executionCount: 3, stillRunning: false, persistence: { status: "saved" }, hasWidgetOutput: true,
+    }) });
+    await settle();
+    expect(lab.context.revert).not.toHaveBeenCalled();
+    iopub("execute_input", { execution_count: 3 });
+    // Lab's own copy of the kernel message, distinct from the disk object.
+    iopub("display_data", { data: JSON.parse(JSON.stringify(output.data)), metadata: {} });
+    iopub("status", { execution_state: "idle" });
+    await settle();
+    expect(lab.context.revert).toHaveBeenCalledTimes(1);
+    expect(lab.model(1).trusted).toBe(true);
+    expect(lab.model(0).trusted).toBe(false);
+    expect(lab.cell(1).outputs).toEqual([output]);
   });
 
   it("highlights metadata-less code without changing notebook metadata or overriding another kernel", async () => {

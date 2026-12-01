@@ -58,6 +58,13 @@ export default defineConfig({
       PORT: String(PORT),
       SMART_NOTES_VAULT: VAULT,
       SMART_NOTES_STATE_DIR: STATE_DIR,
+      // Isolate the Companion chat runtime (settings.json, sessions, uploads)
+      // from the shared ~/.cli-chat/dev-workspace/smart-notes default. Without
+      // this, any spec that calls POST /api/chat/settings (e.g. to stub a
+      // provider command) overwrites the SAME file the live production
+      // server on :3002 reads on every turn — a real SN-434 incident where
+      // an e2e codexCommand stub hijacked the production Companion.
+      CLI_CHAT_RUNTIME_DIR: path.join(STATE_DIR, 'cli-chat'),
       // Isolate from production `.next` (start:stable on :3002) and from AV
       // preview `.next-dev`. Without this, NODE_ENV=development compiles into
       // `.next` and corrupts / deletes the live production BUILD_ID.

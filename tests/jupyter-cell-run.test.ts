@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { WebSocketServer, type WebSocket as ServerSocket } from "ws";
 
+import { cellSourceRevision } from "@/lib/jupyter-cell-fingerprint";
 import { __resetCellRunsForTesting, clampAwaitMs, getJupyterCellRun } from "@/server/jupyter/cell-run";
 import { __resetForTesting } from "@/server/jupyter/runtime";
 import { executeVaultTool } from "@/server/vault/agent-tools";
@@ -210,10 +211,19 @@ describe("jupyter_cell_run (SN-376 short await)", () => {
     expect(fake.executeRequests).toHaveLength(1);
     expect(fake.executeRequests[0]).toMatchObject({
       channel: "shell",
-      header: { msg_type: "execute_request" },
+      header: {
+        msg_type: "execute_request",
+        smart_notes_cell_run: JSON.stringify({
+          runId: data.run.runId,
+          path: "notebook.ipynb",
+          index: 0,
+          cellId: "code-1",
+          sourceRevision: cellSourceRevision("print('hello')\n6 * 7"),
+        }),
+      },
       content: { code: "print('hello')\n6 * 7", silent: false, store_history: true, allow_stdin: false },
     });
-    // Output is reported in the tool result only; notebook.ipynb is untouched.
+    // Lab can receive IOPub while the host leaves notebook.ipynb to Lab's save path.
     expect(await fs.readFile(notebookPath(), "utf8")).toBe(before);
     expect(getJupyterCellRun(data.run.runId)?.status).toBe("completed");
   });

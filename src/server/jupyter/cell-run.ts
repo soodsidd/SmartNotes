@@ -26,8 +26,8 @@ import { readNotebookCellForRun } from "@/server/vault/jupyter-notebook";
 // 1–60s). A run that finishes inside the window returns bounded outputs; a run
 // still going at the threshold returns a structured "still running" payload
 // (runId + cellId + note) and keeps listening in a process-global run registry
-// so the wake/detach story (SN-377) can pick it up. For vault pages, outputs
-// are reported in the tool result only — notebook.ipynb is never written.
+// so the wake/detach story (SN-377) can pick it up. An open Lab notebook
+// receives the same run's IOPub messages on its own kernel connection.
 //
 // SN-381: a Deep Work (project workspace) run additionally (1) announces
 // throttled live progress on `workspace_cell_run_updated` so the open
@@ -373,7 +373,15 @@ function emitRun(record: CellRunRecord): void {
   }
   if (!record.workspace) return;
   emitVaultSideEffects({
-    workspaceCellRunUpdated: { rootPath: record.workspace.rootPath, path: record.pagePath, run: toPayload(record) },
+    workspaceCellRunUpdated: {
+      rootPath: record.workspace.rootPath,
+      path: record.pagePath,
+      run: {
+        ...toPayload(record),
+        hasWidgetOutput: record.outputs.some((output) =>
+          output.data && Object.hasOwn(output.data, "application/vnd.jupyter.widget-view+json")),
+      },
+    },
   });
 }
 
@@ -703,15 +711,26 @@ function openChannels(server: LiveNotebookServer, kernelId: string, clientSessio
   });
 }
 
-function executeRequest(msgId: string, clientSession: string, code: string): string {
+function executeRequest(record: CellRunRecord, clientSession: string, code: string): string {
   return JSON.stringify({
     header: {
-      msg_id: msgId,
+      msg_id: record.msgId,
       msg_type: "execute_request",
       username: "smart-notes-companion",
       session: clientSession,
       date: new Date().toISOString(),
       version: "5.3",
+      // IOPub copies this header into parent_header. Lab can route the
+      // broadcast to the saved cell even though its own client has no future
+      // for Companion's execute_request.
+      // ipykernel also hashes parent header values when buffering stdout.
+      smart_notes_cell_run: JSON.stringify({
+        runId: record.runId,
+        path: record.server.notebookFile,
+        index: record.index,
+        cellId: record.cellId,
+        sourceRevision: record.sourceRevision,
+      }),
     },
     parent_header: {},
     metadata: {},
@@ -749,9 +768,7 @@ function finishedHint(payload: JupyterCellRunPayload): string {
   if (payload.persistence?.status === "conflict") {
     return `${outcome} Its outputs could NOT be saved to the notebook (${payload.persistence.message ?? "the notebook changed"}). Give the owner these outputs and ask them to reconcile the notebook; the cell already ran once, so do not re-run it.`;
   }
-  return payload.status === "error"
-    ? `${outcome} Outputs are reported here only — notebook.ipynb was not modified.`
-    : `${outcome} Outputs are reported here only — notebook.ipynb was not modified; the open Lab view does not render them.`;
+  return `${outcome} The open JupyterLab notebook receives the live output and can save it normally.`;
 }
 
 function stillRunningHint(payload: JupyterCellRunPayload, awaitMs: number): string {
@@ -867,7 +884,7 @@ export async function runJupyterCell(input: RunJupyterCellInput, deps: RunJupyte
   );
 
   try {
-    socket.send(executeRequest(record.msgId, clientSession, cell.source));
+    socket.send(executeRequest(record, clientSession, cell.source));
   } catch (error) {
     finish(record, "failed", { code: "JUPYTER_RUN_FAILED", message: `Could not send the execute request: ${(error as Error).message}` });
   }

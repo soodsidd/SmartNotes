@@ -619,14 +619,9 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
     if (!reason) scheduleReport(app);
   };
 
-  // SN-381: Companion cell runs, shown natively in the open notebook.
-  //
-  // Execution and the saved .ipynb stay server-owned: the host relays bounded
-  // run snapshots, and this frame only (a) mirrors them into the matching
-  // code cell's output model while the run is live, and (b) once the server
-  // reports the outputs saved, reloads the document in place - but only when
-  // the document's unsaved state is provably nothing but this run's outputs.
-  // Owner edits are never discarded; anything else becomes a visible notice.
+  // Lab's kernel connection supplies live outputs. Deep Work snapshots still
+  // provide a summary fallback and reconcile the server's save, subject to
+  // the SN-381 unsaved-cell guard.
   const MAX_TRACKED_RUNS = 20;
   const liveCellRuns = new Map();
   // Reloads and run updates are applied strictly in arrival order, so a
@@ -844,7 +839,7 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
       (runId && cell.id === runId ? cell.bare !== baseline[index].bare : cell.full !== baseline[index].full));
   };
 
-  const findRunModel = (content, cell) => {
+  const findRunCell = (content, cell) => {
     const widgets = Array.isArray(content && content.widgets) ? content.widgets : [];
     let widget = null;
     if (typeof cell.cellId === 'string' && cell.cellId) {
@@ -856,7 +851,82 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
     if (!model || model.type !== 'code') return null;
     // The cell must hold exactly the source that ran, or its output would lie.
     if (typeof cell.sourceRevision === 'string' && sourceRevision(cellSource(model)) !== cell.sourceRevision) return null;
-    return model;
+    return widget;
+  };
+
+  const trackRun = (runId, path) => {
+    if (typeof runId !== 'string' || !runId || runId.length > 100) return null;
+    let tracked = liveCellRuns.get(runId);
+    if (!tracked) {
+      tracked = { path, shown: '', notice: undefined };
+      liveCellRuns.set(runId, tracked);
+      while (liveCellRuns.size > MAX_TRACKED_RUNS) liveCellRuns.delete(liveCellRuns.keys().next().value);
+    }
+    return tracked.path === path ? tracked : null;
+  };
+
+  const boundNotebookOutputs = new WeakSet();
+  const bindCompanionOutputs = (app, widget) => {
+    const session = widget.context?.sessionContext;
+    if (!session || !session.iopubMessage || boundNotebookOutputs.has(widget)) return;
+    boundNotebookOutputs.add(widget);
+    const disposers = [];
+    connect(session.iopubMessage, (_, message) => {
+      const parent = message.parent_header;
+      const tagged = parent && parent.username === 'smart-notes-companion' && parent.smart_notes_cell_run;
+      if (typeof tagged !== 'string' || tagged.length > 4096) return;
+      const type = message.header.msg_type;
+      const output = message.content;
+      const isOutput = ['stream', 'display_data', 'execute_result', 'error'].includes(type);
+      const isIdle = type === 'status' && output.execution_state === 'idle';
+      if (!isOutput && !isIdle && type !== 'execute_input' && type !== 'clear_output') return;
+      let target;
+      try { target = JSON.parse(tagged); } catch { return; }
+      const path = target && normalizeWorkspacePath(target.path);
+      if (!path || path !== normalizeWorkspacePath(widget.context.path)) return;
+      const kernel = session.session && session.session.kernel;
+      // Widget state and binary buffers stay on Lab's own kernel connection.
+      // iopubMessage arrives after Lab processes earlier comm_open messages.
+      void enqueueHostWork(() => {
+        if (!kernel || session.session?.kernel !== kernel || widget.isDisposed ||
+            path !== normalizeWorkspacePath(widget.context.path)) return;
+        const cell = findRunCell(widget.content, target);
+        if (!cell || !cell.model.outputs) return;
+        const model = cell.model;
+        const tracked = trackRun(target.runId, path);
+        if (!tracked) return;
+        const future = cell.outputArea && cell.outputArea.future;
+        if (type === 'execute_input') {
+          tracked.native = { model, kernel, future, idle: false };
+          model.outputs.clear();
+          cell.outputHidden = false;
+          model.trusted = true;
+          if (Number.isInteger(output.execution_count)) model.executionCount = output.execution_count;
+          if ('executionState' in model) model.executionState = 'running';
+          return;
+        }
+        const native = tracked.native;
+        if (!native || native.model !== model || native.kernel !== kernel || native.idle) return;
+        // A new native future means the owner has run this cell in Lab.
+        if (isIdle) {
+          native.idle = true;
+          if (native.future === future && 'executionState' in model) model.executionState = 'idle';
+          const saved = tracked.saved;
+          tracked.saved = null;
+          if (saved) return applyCellRunUpdate(app, saved);
+          return;
+        }
+        if (native.future !== future) return;
+        if (type === 'clear_output') model.outputs.clear(Boolean(output.wait));
+        if (isOutput) {
+          const { transient, ...value } = output;
+          model.outputs.add({ ...value, output_type: type });
+        }
+      });
+    }, disposers);
+    connect(widget.disposed, () => {
+      for (const dispose of disposers.splice(0)) dispose();
+    }, disposers);
   };
 
   const liveOutputs = (run) => {
@@ -919,33 +989,53 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
     if (!path || !parts.isNotebook || parts.workspacePath !== path) return;
     const context = parts.widget && parts.widget.context;
     const documentModel = context && context.model;
-    let tracked = liveCellRuns.get(run.runId);
-    if (!tracked) {
-      tracked = { path, shown: '', notice: undefined };
-      liveCellRuns.set(run.runId, tracked);
-      while (liveCellRuns.size > MAX_TRACKED_RUNS) liveCellRuns.delete(liveCellRuns.keys().next().value);
-    }
-    const model = findRunModel(parts.content, run.cell);
+    const tracked = trackRun(run.runId, path);
+    if (!tracked) return;
+    const cell = findRunCell(parts.content, run.cell);
+    const model = cell && cell.model;
+    const native = tracked.native;
+    const showOutput = () => model && (native?.model === model || showRun(model, run, tracked));
     const persistence = run.persistence && typeof run.persistence.status === 'string' ? run.persistence : null;
     let notice = null;
 
     if (persistence && persistence.status === 'saved') {
-      const onlyRunOutput = !(documentModel && documentModel.dirty) || !hasUnsavedCellEdits(parts, model);
+      if (run.hasWidgetOutput && !native?.idle) {
+        // Socket.IO can deliver persistence before Lab's kernel channel has
+        // processed the display. Reconcile after the ordered IOPub idle.
+        tracked.saved = message;
+        return;
+      }
+      const ownerReran = native?.model === model && native.future !== (cell.outputArea && cell.outputArea.future);
+      const onlyRunOutput = !ownerReran && (!(documentModel && documentModel.dirty) || !hasUnsavedCellEdits(parts, model));
       if (onlyRunOutput && context && typeof context.revert === 'function') {
         try {
+          // Deep copy: toJSON() shares the mime data objects, and ipywidgets
+          // blanks model_id in them when revert() disposes the old views.
+          const widgetOutputs = run.hasWidgetOutput && native?.model === model
+            ? JSON.parse(JSON.stringify(model.outputs.toJSON()))
+            : null;
           // context.revert() reloads from disk without JupyterLab's
           // "discard changes?" dialog; it is reached only when nothing but
           // this run's (now saved) outputs is unsaved.
           await keepNotebookPlace(app, path, () => context.revert());
+          if (widgetOutputs && native.kernel === context.sessionContext?.session?.kernel) {
+            // The server save bypasses Jupyter's signing. Restore the outputs
+            // received on this kernel connection before marking the cell trusted.
+            const reloaded = findRunCell(parts.content, run.cell);
+            if (reloaded) {
+              reloaded.model.outputs.fromJSON(widgetOutputs);
+              reloaded.model.trusted = true;
+            }
+          }
         } catch {
           notice = 'Companion saved this cell\'s output, but JupyterLab could not reload the notebook. Use File > Reload Notebook from Disk to see it.';
         }
       } else {
-        if (model) showRun(model, run, tracked);
+        showOutput();
         notice = 'Companion saved this cell\'s output to the notebook file, but this notebook has unsaved edits, so it was not reloaded. Your edits are kept: save to keep them (JupyterLab will warn that the file changed on disk), or reload from disk to take the saved version.';
       }
     } else {
-      const shown = model ? showRun(model, run, tracked) : false;
+      const shown = run.hasWidgetOutput ? Boolean(model) : showOutput();
       if (!shown) notice = 'The cell Companion ran was edited, moved, or removed here, so its output is shown only in Companion.';
       if (persistence && persistence.status === 'conflict') {
         const reason = typeof persistence.message === 'string' && persistence.message ? persistence.message.slice(0, 400) : 'The run\'s outputs could not be saved to the notebook.';
@@ -955,7 +1045,6 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
       }
     }
     reportRunNotice(run.runId, tracked, notice);
-    if (!run.stillRunning && persistence && persistence.status !== 'pending') liveCellRuns.delete(run.runId);
     scheduleReport(app);
   };
 
@@ -985,7 +1074,10 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
   const bindCurrentWidget = (app) => {
     disposeCurrent();
     const parts = currentParts(app);
-    if (parts.isNotebook) applyLanguageFallback(parts.widget);
+    if (parts.isNotebook) {
+      applyLanguageFallback(parts.widget);
+      bindCompanionOutputs(app, parts.widget);
+    }
     const content = parts.content;
     const context = parts.widget && parts.widget.context;
     connect(context && context.pathChanged, () => scheduleReport(app));
@@ -1131,6 +1223,9 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
     document.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('message', onMessage);
     bindCurrentWidget(app);
+    for (const widget of app.shell?.widgets?.('main') || []) {
+      if (widget.content && 'activeCell' in widget.content) bindCompanionOutputs(app, widget);
+    }
     window.addEventListener('pagehide', () => {
       disposeCurrent();
       document.removeEventListener('contextmenu', onContextMenu, true);
