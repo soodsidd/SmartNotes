@@ -78,6 +78,7 @@ test.describe("SN-434 live widgets in real JupyterLab", () => {
 
   for (const workspace of [false, true]) {
     test(`${workspace ? "Deep Work" : "vault page"} keeps Companion and manual widget views live`, async ({ page, request }, testInfo) => {
+      await page.route("**/api/companion/fast-lane**", (route) => route.fulfill({ json: {} }));
       const file = workspace ? "widgets.ipynb" : "notebook.ipynb";
       const root = workspace ? workspaceRoot : path.resolve(__dirname, `../.e2e-vault/${pagePath.replace(/\.html$/, ".jupyter")}`);
       await fs.mkdir(root, { recursive: true });

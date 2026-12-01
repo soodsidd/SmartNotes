@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { withFileMutation } from "@/server/atomic-file";
 import { VaultError } from "./errors";
 import { readPage } from "./pages";
 import { resolveVaultPath } from "./paths";
@@ -189,8 +190,7 @@ export async function resolveJupyterNotebookFile(pagePath: string) {
   };
 }
 
-async function readNotebookDocument(pagePath: string) {
-  const resolved = await resolveJupyterNotebookFile(pagePath);
+async function readResolvedNotebookDocument(resolved: Awaited<ReturnType<typeof resolveJupyterNotebookFile>>) {
   let raw = "";
   try {
     raw = await fs.readFile(resolved.absolutePath, "utf8");
@@ -212,6 +212,10 @@ async function readNotebookDocument(pagePath: string) {
     }
     throw new VaultError("INVALID_NOTEBOOK", "Jupyter notebook file could not be parsed as JSON.", 422);
   }
+}
+
+async function readNotebookDocument(pagePath: string) {
+  return readResolvedNotebookDocument(await resolveJupyterNotebookFile(pagePath));
 }
 
 async function writeNotebookDocument(absolutePath: string, notebook: NotebookDocument) {
@@ -448,13 +452,13 @@ export async function createNotebookCell(input: {
   source: string;
   index?: number;
 }) {
-  const { absolutePath, relativePath, notebook } = await readNotebookDocument(input.path);
-  const cells = cellsOf(notebook);
-  const index = insertIndex(cells, input.index);
-  const cell = createCell(input.cellType, input.source);
-  cells.splice(index, 0, cell);
-  await writeNotebookDocument(absolutePath, notebook);
-  return notebookMutationResult(input.path, relativePath, notebook, { index, action: "create" });
+  return mutateNotebook(input.path, (notebook, cells) => {
+    const index = insertIndex(cells, input.index);
+    const cell = createCell(input.cellType, input.source);
+    if (typeof notebook.nbformat_minor === "number" && notebook.nbformat_minor < 5) delete cell.id;
+    cells.splice(index, 0, cell);
+    return { index, action: "create" };
+  });
 }
 
 export async function editNotebookCell(input: {
@@ -464,53 +468,60 @@ export async function editNotebookCell(input: {
   source?: string;
   cellType?: JupyterCellType;
 }) {
-  const { absolutePath, relativePath, notebook } = await readNotebookDocument(input.path);
-  const cells = cellsOf(notebook);
-  const index = resolveCellSelector(cells, input, { required: true })!;
-  const current = cells[index]!;
-  if (input.cellType) {
-    current.cell_type = input.cellType;
-    if (input.cellType === "code" && !Array.isArray(current.outputs)) {
-      current.outputs = [];
-      current.execution_count = null;
+  return mutateNotebook(input.path, (_, cells) => {
+    const index = resolveCellSelector(cells, input, { required: true })!;
+    const current = cells[index]!;
+    if (input.cellType) {
+      current.cell_type = input.cellType;
+      if (input.cellType === "code" && !Array.isArray(current.outputs)) {
+        current.outputs = [];
+        current.execution_count = null;
+      }
+      if (input.cellType !== "code") {
+        delete current.outputs;
+        delete current.execution_count;
+      }
     }
-    if (input.cellType !== "code") {
-      delete current.outputs;
-      delete current.execution_count;
+    if (typeof input.source === "string") {
+      current.source = sourceForNotebook(input.source);
     }
-  }
-  if (typeof input.source === "string") {
-    current.source = sourceForNotebook(input.source);
-  }
-  await writeNotebookDocument(absolutePath, notebook);
-  return notebookMutationResult(input.path, relativePath, notebook, {
-    index,
-    cellId: normalizeCellId(current.id),
-    action: "edit",
+    return { index, cellId: normalizeCellId(current.id), action: "edit" };
   });
 }
 
 export async function deleteNotebookCell(input: { path: string; index: number }) {
-  const { absolutePath, relativePath, notebook } = await readNotebookDocument(input.path);
-  const cells = cellsOf(notebook);
-  const index = requireCellIndex(cells, input.index);
-  cells.splice(index, 1);
-  await writeNotebookDocument(absolutePath, notebook);
-  return notebookMutationResult(input.path, relativePath, notebook, { index, action: "delete" });
+  return mutateNotebook(input.path, (_, cells) => {
+    const index = requireCellIndex(cells, input.index);
+    cells.splice(index, 1);
+    return { index, action: "delete" };
+  });
 }
 
 export async function reorderNotebookCell(input: { path: string; fromIndex: number; toIndex: number }) {
-  const { absolutePath, relativePath, notebook } = await readNotebookDocument(input.path);
-  const cells = cellsOf(notebook);
-  const fromIndex = requireCellIndex(cells, input.fromIndex, "fromIndex");
-  if (!Number.isInteger(input.toIndex)) {
-    throw new VaultError("INVALID_INPUT", '"toIndex" must be an integer.');
-  }
-  const toIndex = Math.min(Math.max(input.toIndex, 0), cells.length - 1);
-  const [cell] = cells.splice(fromIndex, 1);
-  cells.splice(toIndex, 0, cell!);
-  await writeNotebookDocument(absolutePath, notebook);
-  return notebookMutationResult(input.path, relativePath, notebook, { fromIndex, toIndex, action: "reorder" });
+  return mutateNotebook(input.path, (_, cells) => {
+    const fromIndex = requireCellIndex(cells, input.fromIndex, "fromIndex");
+    if (!Number.isInteger(input.toIndex)) {
+      throw new VaultError("INVALID_INPUT", '"toIndex" must be an integer.');
+    }
+    const toIndex = Math.min(Math.max(input.toIndex, 0), cells.length - 1);
+    const [cell] = cells.splice(fromIndex, 1);
+    cells.splice(toIndex, 0, cell!);
+    return { fromIndex, toIndex, action: "reorder" };
+  });
+}
+
+async function mutateNotebook(
+  pagePath: string,
+  change: (notebook: NotebookDocument, cells: NotebookCell[]) => Record<string, unknown>
+) {
+  const resolved = await resolveJupyterNotebookFile(pagePath);
+  const lockPath = await fs.realpath(resolved.absolutePath).catch(() => resolved.absolutePath);
+  return withFileMutation(lockPath, async () => {
+    const { absolutePath, relativePath, notebook } = await readResolvedNotebookDocument(resolved);
+    const mutation = change(notebook, cellsOf(notebook));
+    await writeNotebookDocument(absolutePath, notebook);
+    return notebookMutationResult(pagePath, relativePath, notebook, mutation);
+  });
 }
 
 function notebookMutationResult(
@@ -527,7 +538,7 @@ function notebookMutationResult(
     contentHash: createHash("sha256").update(content).digest("hex").slice(0, 16),
     mutation,
     hint:
-      "Notebook file updated on disk. Jupyter owns the active runtime and may prompt to reload the open notebook before executing changed cells.",
+      "Notebook file updated on disk. An open Smart Notes Jupyter editor can combine the saved change with unrelated editor changes.",
   };
 }
 

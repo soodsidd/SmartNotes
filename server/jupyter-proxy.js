@@ -1,7 +1,9 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { createHash } = require('node:crypto');
 const { parse } = require('url');
+const { withFileMutation } = require('./file-mutation');
 const {
   JUPYTER_FOCUS_BRIDGE_SOURCE,
   injectFocusBridge,
@@ -249,6 +251,81 @@ function writeInjectedLabResponse(res, proxyRes, session) {
   });
 }
 
+const NOTEBOOK_REVISION_HEADER = 'x-smart-notes-notebook-revision';
+
+async function notebookRevision(filePath) {
+  const hash = createHash('sha256');
+  for await (const chunk of fs.createReadStream(filePath)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+// Lab's read/merge/save spans HTTP requests. Compare the exact disk snapshot
+// under the same lock used by Companion cell edits and output writes, then
+// keep the lock until Jupyter's save completes. Return the post-save revision
+// before another Companion write can make it stale.
+async function guardedNotebookRequest(req, res, session, pathname, parts) {
+  const expected = req.headers[NOTEBOOK_REVISION_HEADER];
+  if (!pathname.startsWith(session.proxyBasePath + 'api/contents/') ||
+      !parts?.length || !/\.ipynb$/i.test(parts.at(-1)) ||
+      parts.some((part) => !part || part === '.' || part === '..' || /[/\\:\0]/.test(part)) ||
+      (req.method === 'GET' ? !/^read(?::[a-f0-9]{64})?$/.test(expected) : req.method !== 'PUT' || !/^[a-f0-9]{64}$/.test(expected))) {
+    sendProxyError(res, 400, 'Invalid notebook sync request.');
+    return;
+  }
+  const realRoot = await fs.promises.realpath(session.folder);
+  const filePath = path.resolve(realRoot, ...parts);
+  await withFileMutation(filePath, async () => {
+    if (req.destroyed || res.destroyed) return;
+    const realFile = await fs.promises.realpath(filePath);
+    if (path.relative(filePath, realFile) || !(await fs.promises.stat(realFile)).isFile()) {
+      sendProxyError(res, 403, 'Notebook sync requires a regular file inside the workspace.');
+      return;
+    }
+    const revision = await notebookRevision(realFile);
+    if (req.method === 'GET' && expected === 'read:' + revision) {
+      res.writeHead(304, { 'cache-control': 'no-store' });
+      res.end();
+      return;
+    }
+    if (req.method === 'PUT' && revision !== expected) {
+      req.resume();
+      sendProxyError(res, 409, 'The notebook changed during Save.');
+      return;
+    }
+    const headers = proxyHeadersForRequest(req, session, pathname);
+    delete headers[NOTEBOOK_REVISION_HEADER];
+    await new Promise((resolve, reject) => {
+      const upstream = http.request({
+        hostname: '127.0.0.1', port: session.port, method: req.method, path: req.url, headers,
+      }, async (response) => {
+        try {
+          response.on('error', reject);
+          const status = response.statusCode || 502;
+          const forwarded = rewriteResponseHeaders(response.headers, session);
+          if (status >= 200 && status < 300) {
+            forwarded[NOTEBOOK_REVISION_HEADER] = req.method === 'GET' ? revision : await notebookRevision(realFile);
+            forwarded['cache-control'] = 'no-store';
+          }
+          response.once('end', resolve);
+          if (res.destroyed) {
+            response.resume();
+            return;
+          }
+          res.writeHead(status, forwarded);
+          res.once('close', () => response.resume());
+          response.pipe(res);
+        } catch (error) {
+          response.resume();
+          reject(error);
+        }
+      });
+      upstream.once('error', reject);
+      req.once('aborted', () => upstream.destroy());
+      req.pipe(upstream);
+    });
+  });
+}
+
 function handleJupyterProxyRequest(req, res) {
   const parsed = parseProxyRequestUrl(req.url);
   if (!parsed) {
@@ -273,6 +350,14 @@ function handleJupyterProxyRequest(req, res) {
 
   if (req.method === 'GET' && isBridgeRequest(parsed.pathname, session)) {
     sendFocusBridge(res);
+    return true;
+  }
+
+  if (req.headers[NOTEBOOK_REVISION_HEADER] !== undefined) {
+    void guardedNotebookRequest(req, res, session, parsed.pathname, contentsApiSegments(parsed.pathname)).catch((error) => {
+      if (res.headersSent) res.destroy();
+      else sendProxyError(res, error.code === 'ENOENT' ? 404 : 502, 'The notebook could not be synchronized.');
+    });
     return true;
   }
 

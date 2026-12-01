@@ -1,4 +1,6 @@
 const BRIDGE_PATH = 'smart-notes-focus-bridge.js';
+const { notebookMergeRules } = require('./jupyter-notebook-merge');
+const { createNotebookSync } = require('./jupyter-notebook-sync');
 
 // This source runs inside the same-origin JupyterLab frame. It uses Lab's
 // public shell/notebook/editor models plus browser selection geometry to send
@@ -26,6 +28,8 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
   let currentDisposers = [];
   let reportTimer = 0;
   let lastPayload = '';
+  let notebookSync;
+  let lastNotebookContext;
   const modelRevisions = new WeakMap();
 
   const connect = (signal, handler, bucket = currentDisposers) => {
@@ -565,6 +569,15 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
         reason = 'No Jupyter document is open to reload.';
       } else if (parts.workspacePath !== focusPath) {
         reason = FOCUS_CHANGED_REASON;
+      } else if (parts.isNotebook && notebookSync.bind(parts.widget)) {
+        try {
+          await notebookSync.sync(parts.widget);
+        } catch {
+          reason = 'JupyterLab could not synchronize this notebook. Save to retry.';
+        }
+        post({ source: SOURCE, version: VERSION, kind: 'command-result',
+          result: { requestId, command: semantic, ok: !reason, reason }, focus: focusSnapshot(app) });
+        return;
       } else if (model && model.dirty && hasUnsavedCellEdits(parts)) {
         reason = 'This document has unsaved changes, so it was not reloaded from disk.';
       }
@@ -828,6 +841,8 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
   const hasUnsavedCellEdits = (parts, runModel) => {
     const context = parts.widget && parts.widget.context;
     const documentModel = context && context.model;
+    const unsavedCells = context && notebookSync?.hasUnsavedCells(context);
+    if (parts.isNotebook && typeof unsavedCells === 'boolean') return unsavedCells;
     if (!documentModel || !documentModel.dirty) return false;
     if (!parts.isNotebook) return true;
     const baseline = documentBaselines.get(context);
@@ -887,16 +902,24 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
       const kernel = session.session && session.session.kernel;
       // Widget state and binary buffers stay on Lab's own kernel connection.
       // iopubMessage arrives after Lab processes earlier comm_open messages.
-      void enqueueHostWork(() => {
+      void enqueueHostWork(async () => {
         if (!kernel || session.session?.kernel !== kernel || widget.isDisposed ||
             path !== normalizeWorkspacePath(widget.context.path)) return;
-        const cell = findRunCell(widget.content, target);
+        const findCell = () => findRunCell(widget.content, notebookSync.resolveRunTarget(widget.context, target));
+        let cell = findCell();
+        if (!cell && type === 'execute_input' && notebookSync.bind(widget)) {
+          // A tool can create a cell and run it before the host receives the
+          // edit event. Resolve the saved cell before the following IOPub.
+          await notebookSync.sync(widget);
+          cell = findCell();
+        }
         if (!cell || !cell.model.outputs) return;
         const model = cell.model;
         const tracked = trackRun(target.runId, path);
         if (!tracked) return;
         const future = cell.outputArea && cell.outputArea.future;
         if (type === 'execute_input') {
+          if (!notebookSync.mayShowRunOutput(widget.context, model)) return;
           tracked.native = { model, kernel, future, idle: false };
           model.outputs.clear();
           cell.outputHidden = false;
@@ -910,7 +933,10 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
         // A new native future means the owner has run this cell in Lab.
         if (isIdle) {
           native.idle = true;
-          if (native.future === future && 'executionState' in model) model.executionState = 'idle';
+          if (native.future === future) {
+            if ('executionState' in model) model.executionState = 'idle';
+            notebookSync.markRunOutput(model, target.runId);
+          }
           const saved = tracked.saved;
           tracked.saved = null;
           if (saved) return applyCellRunUpdate(app, saved);
@@ -991,18 +1017,34 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
     const documentModel = context && context.model;
     const tracked = trackRun(run.runId, path);
     if (!tracked) return;
-    const cell = findRunCell(parts.content, run.cell);
+    const cell = findRunCell(parts.content, notebookSync.resolveRunTarget(context, run.cell));
     const model = cell && cell.model;
     const native = tracked.native;
-    const showOutput = () => model && (native?.model === model || showRun(model, run, tracked));
+    const showOutput = () => {
+      if (!model || native?.model === model) return Boolean(model);
+      if (!notebookSync.mayShowRunOutput(context, model) || !showRun(model, run, tracked)) return false;
+      notebookSync.markRunOutput(model, run.runId);
+      return true;
+    };
     const persistence = run.persistence && typeof run.persistence.status === 'string' ? run.persistence : null;
     let notice = null;
 
     if (persistence && persistence.status === 'saved') {
-      if (run.hasWidgetOutput && !native?.idle) {
+      if (native ? !native.idle : run.hasWidgetOutput && !notebookSync.bind(parts.widget)) {
         // Socket.IO can deliver persistence before Lab's kernel channel has
         // processed the display. Reconcile after the ordered IOPub idle.
         tracked.saved = message;
+        return;
+      }
+      if (notebookSync.bind(parts.widget)) {
+        try {
+          if (model) notebookSync.markRunOutput(model, run.runId, true);
+          await notebookSync.sync(parts.widget);
+        } catch {
+          notice = 'Companion saved this cell\'s output. JupyterLab could not synchronize it yet. Save to retry.';
+        }
+        reportRunNotice(run.runId, tracked, notice);
+        scheduleReport(app);
         return;
       }
       const ownerReran = native?.model === model && native.future !== (cell.outputArea && cell.outputArea.future);
@@ -1080,6 +1122,13 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
     }
     const content = parts.content;
     const context = parts.widget && parts.widget.context;
+    if (parts.isNotebook && context !== lastNotebookContext && notebookSync.bind(parts.widget)) {
+      const widget = parts.widget;
+      void enqueueHostWork(async () => {
+        if (app.shell.currentWidget === widget) await notebookSync.sync(widget);
+      });
+    }
+    lastNotebookContext = parts.isNotebook ? context : null;
     connect(context && context.pathChanged, () => scheduleReport(app));
     // SN-381: the cell baseline follows what is on disk - on load, then after
     // every save or revert (fileChanged), never while owner edits are pending.
@@ -1134,6 +1183,10 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
   };
 
   const start = (app) => {
+    notebookSync = (${createNotebookSync.toString()})(app, (${notebookMergeRules.toString()})(), (reason) => {
+      post({ source: SOURCE, version: VERSION, kind: 'cell-run-update-result', runId: 'notebook-sync', reason });
+      scheduleReport(app);
+    }, (widget) => app.shell.currentWidget === widget);
     const shellDisposers = [];
     const rebind = () => bindCurrentWidget(app);
     connect(app.shell && app.shell.currentChanged, rebind, shellDisposers);
@@ -1209,6 +1262,12 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
       else if (message.kind === 'command' && (message.command === 'reload-document' || message.command === 'close-removed-document')) void enqueueHostWork(() => dispatchCommand(app, message));
       else if (message.kind === 'command') void dispatchCommand(app, message);
       else if (message.kind === 'cell-run-update') void enqueueHostWork(() => applyCellRunUpdate(app, message));
+      else if (message.kind === 'notebook-visible') {
+        void enqueueHostWork(() => {
+          const parts = currentParts(app);
+          if (parts.isNotebook) return notebookSync.sync(parts.widget);
+        });
+      }
       else if (message.kind === 'follow-companion') {
         if (typeof message.requestId === 'string') {
           if (receivedReveals.has(message.requestId)) return;
@@ -1224,7 +1283,10 @@ const JUPYTER_FOCUS_BRIDGE_SOURCE = String.raw`(() => {
     window.addEventListener('message', onMessage);
     bindCurrentWidget(app);
     for (const widget of app.shell?.widgets?.('main') || []) {
-      if (widget.content && 'activeCell' in widget.content) bindCompanionOutputs(app, widget);
+      if (widget.content && 'activeCell' in widget.content) {
+        notebookSync.bind(widget);
+        bindCompanionOutputs(app, widget);
+      }
     }
     window.addEventListener('pagehide', () => {
       disposeCurrent();

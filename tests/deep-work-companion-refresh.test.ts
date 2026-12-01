@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 
 import {
-  canRemountJupyterSurface,
   deepWorkSourceRefreshDecision,
   stickyRootRevalidationDisposition,
 } from "@/lib/deep-work-refresh";
@@ -51,11 +50,16 @@ describe("SN-270 Deep Work root survives a Companion notebook edit", () => {
       expect(decision).toEqual({ kind: "reload-document", path: "notebooks/walkthrough.ipynb" });
     });
 
-    it("never reloads a document with unsaved local cells", () => {
+    it("sends dirty notebooks through the in-place merge and guards other dirty files", () => {
       expect(deepWorkSourceRefreshDecision(refreshInput({ activeDocumentDirty: true }))).toEqual({
-        kind: "blocked-dirty",
+        kind: "reload-document",
         path: "notebooks/walkthrough.ipynb",
       });
+      expect(deepWorkSourceRefreshDecision(refreshInput({
+        activeDocumentDirty: true,
+        activeWorkspacePath: "src/main.py",
+        event: { rootPath: ROOT, path: "src/main.py" },
+      }))).toEqual({ kind: "blocked-dirty", path: "src/main.py" });
     });
 
     it("leaves a Companion run's output save to the run update instead of reloading or blocking (SN-381)", () => {
@@ -106,16 +110,6 @@ describe("SN-270 Deep Work root survives a Companion notebook edit", () => {
         kind: "ignore",
         reason: "no-deep-work",
       });
-    });
-  });
-
-  describe("remount boundary", () => {
-    it("forbids the key/remount refresh for a Deep Work surface and allows it for a vault page", () => {
-      // Remounting re-runs the launch effect, which destroys the workspace
-      // session, its Companion capability, the active file, and the rooted
-      // Jupyter server. A note-owned .jupyter page has none of that to lose.
-      expect(canRemountJupyterSurface(true)).toBe(false);
-      expect(canRemountJupyterSurface(false)).toBe(true);
     });
   });
 
@@ -273,16 +267,15 @@ describe("SN-270 Deep Work root survives a Companion notebook edit", () => {
       expect(shell).toContain("deepWorkFollowFromSourceEvent(");
     });
 
-    it("never bumps the remount nonce for a Deep Work surface", () => {
-      expect(shell).toContain("canRemountJupyterSurface(");
-      // SN-348: the frame generation is part of the cached frame's key, so the
-      // guard is what keeps a Deep Work root alive. If this key ever stops
-      // including the generation, the guard can be revisited - but not silently.
+    it("does not remount the Lab frame on Companion notebook writes", () => {
+      expect(shell).toContain("setVaultNotebookSync((previous) =>");
+      expect(shell).toContain("setWorkspaceDocumentReload((current) =>");
       expect(shell).toContain("key={`${entry.identity}:${entry.generation}`}");
     });
 
     it("passes the in-place reload as a prop, never as part of the view key", () => {
-      expect(shell).toContain("externalReload={visible && activeProjectWorkspace ? workspaceDocumentReload : null}");
+      expect(shell).toContain("activeProjectWorkspace ? workspaceDocumentReload");
+      expect(shell).toContain("vaultNotebookSync?.pagePath === entry.pagePath ? vaultNotebookSync : null");
       expect(shell).not.toContain("workspaceDocumentReload}`}");
       expect(view).toContain(
         'dispatchCommand("reload-document", undefined, { path: externalReload.path })'

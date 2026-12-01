@@ -413,28 +413,25 @@ export function JupyterNotebookView({
     };
   }, [dispatchCommand, frameLoaded, state.phase, workspace?.activeFile, workspace?.activeLine]);
 
-  // SN-270: apply a Companion/external write to the focused Deep Work document
-  // *in place*. This is deliberately a dispatched bridge command rather than a
-  // key/remount: remounting would re-run the launch effect and destroy the
-  // workspace session, its Companion capability, the focus state, and the
-  // rooted Lab frame - i.e. it would drop the owner out of the Deep Work root
-  // in order to show a changed cell.
-  //
-  // The command names its target document. The shell validated the write
-  // against the focused path when the socket event arrived, but this effect
-  // runs later and the frame handles the message later still, so the owner can
-  // switch tabs in between. Carrying the path lets the bridge re-check identity
-  // against the live focus immediately before running `docmanager:reload`, and
-  // refuse rather than reload an unrelated document. The bridge independently
-  // refuses while the live model is dirty, so unsaved cells are never
-  // discarded; both reasons surface through the ordinary command-result path.
+  // The bridge rechecks the targeted path against live focus and reconciles
+  // the saved write in the existing frame.
   const handledExternalReloadRef = React.useRef<number | null>(null);
   React.useEffect(() => {
-    if (!workspace || !externalReload || state.phase !== "ready" || !frameLoaded) return;
+    if (!externalReload || state.phase !== "ready" || !frameLoaded) return;
     if (handledExternalReloadRef.current === externalReload.nonce) return;
     handledExternalReloadRef.current = externalReload.nonce;
     dispatchCommand("reload-document", undefined, { path: externalReload.path });
-  }, [dispatchCommand, externalReload, frameLoaded, state.phase, workspace]);
+  }, [dispatchCommand, externalReload, frameLoaded, state.phase]);
+
+  // A retained frame may have missed a write notification while hidden.
+  React.useEffect(() => {
+    if (!isActive || state.phase !== "ready" || !frameLoaded) return;
+    iframeRef.current?.contentWindow?.postMessage({
+      source: JUPYTER_HOST_MESSAGE_SOURCE,
+      version: JUPYTER_FOCUS_MESSAGE_VERSION,
+      kind: "notebook-visible",
+    }, window.location.origin);
+  }, [frameLoaded, isActive, state.phase]);
 
   const handledExternalRemovedRef = React.useRef<number | null>(null);
   React.useEffect(() => {

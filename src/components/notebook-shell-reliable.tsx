@@ -152,7 +152,6 @@ import {
   shouldFallbackBoundJupyterWorkspace,
 } from "@/lib/jupyter-page-workspace";
 import {
-  canRemountJupyterSurface,
   deepWorkSourceRefreshDecision,
   sameDeepWorkRootPath,
   stickyRootRevalidationDisposition,
@@ -1240,6 +1239,8 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   // src/lib/deep-work-refresh.ts for why a remount loses the root.
   const [workspaceDocumentReload, setWorkspaceDocumentReload] =
     React.useState<{ path: string; nonce: number } | null>(null);
+  const [vaultNotebookSync, setVaultNotebookSync] =
+    React.useState<{ pagePath: string; path: string; nonce: number } | null>(null);
   const [workspaceDocumentRemoved, setWorkspaceDocumentRemoved] =
     React.useState<{ path: string; nonce: number } | null>(null);
   const [workspaceDocumentConflict, setWorkspaceDocumentConflict] = React.useState<string | null>(null);
@@ -3047,33 +3048,20 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       if (!event.path) return;
       const current = draftRef.current;
       if (!current || current.noteType !== "jupyter" || current.path !== event.path) return;
-      // SN-270/SN-347: the frame generation is part of the Jupyter view's React
-      // key, so bumping it remounts the surface. That is fine for a note-owned
-      // .jupyter page, which has no session identity to lose, but for a Deep
-      // Work root — opened/sticky or page-bound (SN-347) — it would relaunch
-      // the workspace session and throw away the capability, the active file,
-      // and the rooted server. Deep Work refreshes in place instead (see
-      // handleWorkspaceSourceUpdated). A page-bound surface is also the one
-      // case where the edited notebook.ipynb is not even the visible document.
-      if (
-        !canRemountJupyterSurface(
-          Boolean(activeDeepWorkWorkspace(projectWorkspaceRef.current, current.path)) ||
-            Boolean(activeBoundWorkspaceRef.current)
-        )
-      ) {
-        return;
-      }
+      // A page-bound surface shows a different file in its Deep Work root.
+      if (activeDeepWorkWorkspace(projectWorkspaceRef.current, current.path) || activeBoundWorkspaceRef.current) return;
       setPendingPageReload((pending) => (pending?.page.path === event.path ? null : pending));
       setReloadSafetyMessage(null);
-      reloadActiveJupyterFrame();
+      setVaultNotebookSync((previous) => ({
+        pagePath: current.path, path: "notebook.ipynb", nonce: (previous?.nonce ?? 0) + 1,
+      }));
     };
 
     // SN-270: a Companion (or any external) write landed inside a Deep Work root.
     // Refresh only the focused document, in place, and leave every piece of
     // session identity - openedWorkspace, the sticky record, the workspace
     // session/capability, the active file, and the rooted Jupyter server -
-    // untouched. A dirty document is left alone for JupyterLab's own
-    // file-changed conflict handling rather than being silently reverted.
+    // untouched. Notebook conflicts are decided inside the Lab frame.
     const handleWorkspaceSourceUpdated = (event: DeepWorkSourceUpdatedEvent) => {
       const current = draftRef.current;
       if (
@@ -8597,7 +8585,10 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
                         // clears both in effect cleanup when hidden, so no guard here.
                         onFocusChange={setActiveJupyterFocus}
                         onWorkspaceReady={setWorkspaceSession}
-                        externalReload={visible && activeProjectWorkspace ? workspaceDocumentReload : null}
+                        externalReload={visible ? (
+                          activeProjectWorkspace ? workspaceDocumentReload
+                            : vaultNotebookSync?.pagePath === entry.pagePath ? vaultNotebookSync : null
+                        ) : null}
                         externalRemoved={visible && activeProjectWorkspace ? workspaceDocumentRemoved : null}
                         externalConflict={visible && activeProjectWorkspace ? workspaceDocumentConflict : null}
                         externalRun={visible && activeProjectWorkspace ? workspaceCellRun : null}

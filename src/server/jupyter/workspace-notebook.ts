@@ -588,7 +588,7 @@ export async function mutateWorkspaceNotebook(
       mutation,
       hint:
         "Notebook saved on disk. Use the returned revision as expectedRevision for the next cell operation. "
-        + "No kernel was started, stopped, or executed; an open JupyterLab view may prompt to reload.",
+        + "No kernel was started, stopped, or executed. An open Smart Notes Jupyter editor can combine this change with unrelated editor changes.",
     };
   });
   announceWorkspaceSourceWrite(resolved.workspace.realRoot, result, mutationFocusCell(result.mutation));

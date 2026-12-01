@@ -2,25 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-const mutationQueues = new Map<string, Promise<void>>();
-
-export async function withFileMutation<T>(filePath: string, operation: () => Promise<T>): Promise<T> {
-  const key = process.platform === "win32" ? filePath.toLowerCase() : filePath;
-  const previous = mutationQueues.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const queued = previous.catch(() => undefined).then(() => gate);
-  mutationQueues.set(key, queued);
-  await previous.catch(() => undefined);
-  try {
-    return await operation();
-  } finally {
-    release();
-    if (mutationQueues.get(key) === queued) mutationQueues.delete(key);
-  }
-}
+export { withFileMutation, resetFileMutationQueuesForTesting } from "../../server/file-mutation";
 
 async function replaceWithRetry(temporaryPath: string, targetPath: string): Promise<void> {
   const transientCodes = new Set(["EPERM", "EACCES", "EEXIST", "EXDEV"]);
@@ -77,8 +59,4 @@ export function isUtf16Boundary(source: string, offset: number): boolean {
   const previous = source.charCodeAt(offset - 1);
   const current = source.charCodeAt(offset);
   return !(previous >= 0xd800 && previous <= 0xdbff && current >= 0xdc00 && current <= 0xdfff);
-}
-
-export function resetFileMutationQueuesForTesting(): void {
-  mutationQueues.clear();
 }

@@ -95,9 +95,8 @@ export function sameDeepWorkRootPath(a: unknown, b: unknown): boolean {
  *   - Only the *focused* document reloads. Refreshing an unfocused file would
  *     be invisible at best, and at worst would pull focus away from the file
  *     the owner is working in.
- *   - A dirty document is never reloaded. The owner's unsaved cells outrank a
- *     Companion write; the caller surfaces a notice and leaves the choice with
- *     JupyterLab's own conflict handling.
+ *   - Notebook merges run in the frame against its cell baseline. Other dirty
+ *     documents keep the existing guard against an unsafe reload.
  */
 export function deepWorkSourceRefreshDecision(input: {
   /** True only while the Deep Work draft actually owns the Jupyter surface. */
@@ -125,21 +124,10 @@ export function deepWorkSourceRefreshDecision(input: {
   if (typeof input.event.cellRunId === "string" && input.event.cellRunId) {
     return { kind: "ignore", reason: "cell-run-output" };
   }
-  if (input.activeDocumentDirty === true) {
+  if (input.activeDocumentDirty === true && !/\.ipynb$/i.test(eventPath)) {
     return { kind: "blocked-dirty", path: eventPath };
   }
   return { kind: "reload-document", path: eventPath };
-}
-
-/**
- * A Deep Work-owned Jupyter surface must never be refreshed by bumping the
- * remount nonce: the nonce is part of the view's React key, so it destroys the
- * workspace session, its Companion capability, the focus state, and the rooted
- * Lab frame. Note-owned `.jupyter` pages have no such identity to lose and keep
- * the original remount behaviour.
- */
-export function canRemountJupyterSurface(deepWorkActive: boolean): boolean {
-  return !deepWorkActive;
 }
 
 export type StickyRootDisposition = "keep" | "clear";
