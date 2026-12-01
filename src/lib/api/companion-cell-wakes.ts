@@ -10,6 +10,7 @@ export interface CompanionCellWake {
   index: number;
   note: string | null;
   status: CompanionCellWakeStatus;
+  runStatus?: "queued" | "running" | null;
   outcome: string | null;
   threadKey: string;
   storePath: string;
@@ -72,6 +73,7 @@ export interface CompanionCellWakeItem {
   timeoutAt: string;
   /** True once the cell settled and the host is waiting to resume this thread. */
   resuming: boolean;
+  runStatus?: CompanionCellWake["runStatus"];
   cancelling?: boolean;
   error?: string | null;
 }
@@ -106,6 +108,7 @@ export function selectThreadCellWakeItems(
       startedAt: wake.runStartedAt,
       timeoutAt: wake.timeoutAt,
       resuming: wake.status === "resuming",
+      runStatus: wake.runStatus,
       cancelling: state.cancelling?.includes(wake.wakeId) ?? false,
       error: state.errors?.[wake.wakeId] ?? null,
     }));

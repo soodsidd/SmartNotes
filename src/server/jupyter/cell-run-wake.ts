@@ -4,8 +4,9 @@ import path from "node:path";
 
 import { getAppStateDir } from "@/server/app-state";
 import {
+  getJupyterCellRun,
   interruptJupyterCellRun,
-  onJupyterCellRunSettled,
+  watchJupyterCellRun,
   type JupyterCellRunPayload,
   type RunJupyterCellDeps,
 } from "@/server/jupyter/cell-run";
@@ -108,6 +109,7 @@ interface CellWakeRecord {
   pageContext: string;
   status: CellWakeStatus;
   outcome: CellWakeOutcome | null;
+  completionMessage?: string;
   settledAt: number | null;
   resumeTurnId: string | null;
   resumeUserMessageId: string | null;
@@ -124,6 +126,7 @@ export interface CellWakeView {
   index: number;
   note: string | null;
   status: CellWakeStatus;
+  runStatus: "queued" | "running" | null;
   outcome: CellWakeOutcome | null;
   threadKey: string;
   storePath: string;
@@ -153,6 +156,7 @@ interface WakeState {
   timers: Map<string, NodeJS.Timeout>;
   unsubscribers: Map<string, () => void>;
   settling: Map<string, Promise<void>>;
+  deliveringStores: Map<string, string>;
   config: Partial<WakeConfig>;
   writeChain: Promise<void>;
 }
@@ -166,6 +170,7 @@ function state(): WakeState {
       timers: new Map(),
       unsubscribers: new Map(),
       settling: new Map(),
+      deliveringStores: new Map(),
       config: {},
       writeChain: Promise.resolve(),
     } satisfies WakeState;
@@ -200,6 +205,7 @@ function isOpen(status: CellWakeStatus): boolean {
 }
 
 function toView(record: CellWakeRecord): CellWakeView {
+  const runStatus = record.status === "pending" ? getJupyterCellRun(record.runId)?.status : null;
   return {
     wakeId: record.wakeId,
     runId: record.runId,
@@ -208,6 +214,7 @@ function toView(record: CellWakeRecord): CellWakeView {
     index: record.index,
     note: record.note,
     status: record.status,
+    runStatus: runStatus === "queued" || runStatus === "running" ? runStatus : null,
     outcome: record.outcome,
     threadKey: record.threadKey,
     storePath: record.storePath,
@@ -454,12 +461,15 @@ function arm(record: CellWakeRecord): void {
   }, remaining);
   timer.unref?.();
   s.timers.set(record.wakeId, timer);
-  const unsubscribe = onJupyterCellRunSettled(record.runId, (payload) => {
-    const outcome: CellWakeOutcome =
-      payload.status === "completed" || payload.status === "error" || payload.status === "interrupted"
-        ? payload.status
-        : "failed";
-    void settleWake(record.wakeId, outcome, payload);
+  const unsubscribe = watchJupyterCellRun(record.runId, {
+    onRunning: () => emit(record),
+    onSettled(payload) {
+      const outcome: CellWakeOutcome =
+        payload.status === "completed" || payload.status === "error" || payload.status === "interrupted"
+          ? payload.status
+          : "failed";
+      void settleWake(record.wakeId, outcome, payload);
+    },
   });
   if (!unsubscribe) {
     // The run is not in this process's registry (server restarted): nothing will ever settle it.
@@ -469,16 +479,25 @@ function arm(record: CellWakeRecord): void {
   s.unsubscribers.set(record.wakeId, unsubscribe);
 }
 
-async function waitForThreadIdle(record: CellWakeRecord, host: CompanionWakeHost, cfg: WakeConfig): Promise<void> {
+async function acquireIdleThread(record: CellWakeRecord, host: CompanionWakeHost, cfg: WakeConfig): Promise<boolean> {
+  const stores = state().deliveringStores;
   const deadline = Date.now() + cfg.maxIdleWaitMs;
-  let sawBusy = false;
-  while (Date.now() < deadline) {
-    if (record.status !== "resuming") return;
-    if (!host.isThreadBusy(record.threadKey)) break;
-    sawBusy = true;
+  let idleAfter: number | null = 0;
+  while (record.status === "resuming" && Date.now() < deadline) {
+    if (host.isThreadBusy(record.threadKey)) {
+      idleAfter = null;
+    } else {
+      idleAfter ??= Date.now() + cfg.graceMs;
+      // Multiple wakes can settle together. Only one can update this store
+      // and start its turn before the others check whether the thread is idle.
+      if (!stores.has(record.storePath) && Date.now() >= idleAfter) {
+        stores.set(record.storePath, record.wakeId);
+        return true;
+      }
+    }
     await new Promise((resolve) => setTimeout(resolve, cfg.pollMs));
   }
-  if (sawBusy && cfg.graceMs > 0) await new Promise((resolve) => setTimeout(resolve, cfg.graceMs));
+  return false;
 }
 
 function historyFrom(messages: unknown[]): Array<{ role: "user" | "assistant"; content: string }> {
@@ -518,33 +537,64 @@ async function settleWake(
 
   const work = (async () => {
     clearWatch(wakeId);
-    await update(record, { status: "resuming", outcome, settledAt: Date.now() });
+    const message = record.completionMessage ?? buildCellWakeMessage(record, outcome, run);
+    await update(record, { status: "resuming", outcome, settledAt: Date.now(), completionMessage: message });
     const cfg = config();
     const host = cfg.host;
     if (!host) {
       await update(record, { status: "failed", error: "The companion host is unavailable; cannot resume the thread." });
       return;
     }
-    await waitForThreadIdle(record, host, cfg);
-    if (record.status !== "resuming") return; // cancelled while waiting for the thread
-
-    const message = buildCellWakeMessage(record, outcome, run);
-    const turnId = crypto.randomUUID();
-    const userMessageId = `wake-user-${crypto.randomUUID()}`;
-    const assistantMessageId = `wake-assistant-${crypto.randomUUID()}`;
-
-    let history: Array<{ role: "user" | "assistant"; content: string }> = [];
-    let resumeTurnId: string | undefined;
-    try {
-      const sidecar = await readThreadSessions(record.storePath);
-      const scopes = { ...(sidecar.scopes ?? {}) } as Record<string, Record<string, unknown>>;
-      const session = { ...(scopes[record.scopeKey] ?? {}) } as Record<string, unknown>;
-      const messages = Array.isArray(session.messages) ? (session.messages as unknown[]) : [];
-      history = historyFrom(messages);
-      const previous = messages.at(-1) as { role?: unknown; resumeTurnId?: unknown } | undefined;
-      if (previous?.role === "assistant" && typeof previous.resumeTurnId === "string") {
-        resumeTurnId = previous.resumeTurnId;
+    if (!await acquireIdleThread(record, host, cfg)) {
+      if (record.status === "resuming") {
+        await update(record, { status: "failed", error: "The Companion thread stayed busy; cannot resume the cell wake." });
       }
+      return;
+    }
+    try {
+      if (record.status === "resuming") await deliverWake(record, host, message);
+    } finally {
+      s.deliveringStores.delete(record.storePath);
+    }
+  })().finally(() => {
+    s.settling.delete(wakeId);
+  });
+  s.settling.set(wakeId, work);
+  return work;
+}
+
+async function deliverWake(record: CellWakeRecord, host: CompanionWakeHost, message: string): Promise<void> {
+  // Retry a resuming wake with the same message and turn IDs after a restart.
+  const turnId = record.wakeId.slice("wake-".length);
+  const userMessageId = `wake-user-${turnId}`;
+  const assistantMessageId = `wake-assistant-${turnId}`;
+  const delivered = {
+    status: "resumed" as const,
+    resumeTurnId: turnId,
+    resumeUserMessageId: userMessageId,
+    resumeAssistantMessageId: assistantMessageId,
+    error: null,
+  };
+  if (host.getTurn(turnId)) {
+    await update(record, delivered);
+    return;
+  }
+
+  let history: Array<{ role: "user" | "assistant"; content: string }>;
+  let resumeTurnId: string | undefined;
+  try {
+    const sidecar = await readThreadSessions(record.storePath);
+    const scopes = { ...(sidecar.scopes ?? {}) } as Record<string, Record<string, unknown>>;
+    const session = { ...(scopes[record.scopeKey] ?? {}) } as Record<string, unknown>;
+    const messages = Array.isArray(session.messages) ? (session.messages as unknown[]) : [];
+    const existing = messages.findIndex((entry) => (entry as { id?: unknown })?.id === userMessageId);
+    const priorMessages = existing >= 0 ? messages.slice(0, existing) : messages;
+    history = historyFrom(priorMessages);
+    const previous = priorMessages.at(-1) as { role?: unknown; resumeTurnId?: unknown } | undefined;
+    if (previous?.role === "assistant" && typeof previous.resumeTurnId === "string") {
+      resumeTurnId = previous.resumeTurnId;
+    }
+    if (existing < 0) {
       session.messages = [
         ...messages,
         { id: userMessageId, role: "user", content: message },
@@ -554,45 +604,35 @@ async function settleWake(
       session.updatedAt = new Date().toISOString();
       scopes[record.scopeKey] = session;
       await saveThreadSessions(record.storePath, scopes);
-    } catch (error) {
-      await update(record, { status: "failed", error: `Could not write the wake to the companion thread: ${(error as Error).message}` });
-      return;
     }
+  } catch (error) {
+    await update(record, { status: "failed", error: `Could not write the wake to the companion thread: ${(error as Error).message}` });
+    return;
+  }
 
-    let started: { ok: boolean; error?: string };
-    try {
-      started = await host.startHostTurn({
-        turnId,
-        threadKey: record.threadKey,
-        message,
-        history,
-        resumeTurnId,
-        provider: record.provider,
-        model: record.model,
-        appContext: stripConnectionBlock(record.appContext),
-        pageContext: record.pageContext,
-      });
-    } catch (error) {
-      started = { ok: false, error: (error as Error).message };
-    }
-    if (!started.ok) {
-      const reason = started.error || "the companion turn could not start";
-      await markResumeFailed(record, assistantMessageId, turnId, reason);
-      await update(record, { status: "failed", error: `Cell finished but the companion could not resume: ${reason}` });
-      return;
-    }
-    await update(record, {
-      status: "resumed",
-      resumeTurnId: turnId,
-      resumeUserMessageId: userMessageId,
-      resumeAssistantMessageId: assistantMessageId,
-      error: null,
+  let started: { ok: boolean; error?: string };
+  try {
+    started = await host.startHostTurn({
+      turnId,
+      threadKey: record.threadKey,
+      message,
+      history,
+      resumeTurnId,
+      provider: record.provider,
+      model: record.model,
+      appContext: stripConnectionBlock(record.appContext),
+      pageContext: record.pageContext,
     });
-  })().finally(() => {
-    s.settling.delete(wakeId);
-  });
-  s.settling.set(wakeId, work);
-  return work;
+  } catch (error) {
+    started = { ok: false, error: (error as Error).message };
+  }
+  if (!started.ok) {
+    const reason = started.error || "the companion turn could not start";
+    await markResumeFailed(record, assistantMessageId, turnId, reason);
+    await update(record, { status: "failed", error: `Cell finished but the companion could not resume: ${reason}` });
+    return;
+  }
+  await update(record, delivered);
 }
 
 /** Undo the durable pointer and leave a visible failure note on the placeholder. */
@@ -633,16 +673,16 @@ export type RegisterCellRunWakeResult =
   | { wake: null; reason: string };
 
 function resolveSourceTurn(host: CompanionWakeHost, pagePath: string, turnId?: string | null, workspaceCapability?: string): CompanionTurnInfo | string {
-  const matchesWorkspace = (turn: CompanionTurnInfo) => !workspaceCapability || (
-    parseCompanionThreadKey(turn.threadKey)?.storePath === workspaceCapability &&
-    turn.appContext.includes(`- workspaceCapability: ${workspaceCapability}`)
-  );
-  if (turnId) {
-    const turn = host.getTurn(turnId);
-    if (turn && turn.status === "running" && turn.threadKey && matchesWorkspace(turn)) return turn;
-    if (workspaceCapability) return "the calling turn does not own this Deep Work capability";
+  const turn = turnId ? host.getTurn(turnId) : null;
+  if (workspaceCapability) {
+    // A Deep Work turn can have a shared vault page or section address.
+    // Authority comes from the capability the host validated at acceptance.
+    return turn?.status === "running" && turn.workspaceCapability === workspaceCapability
+      ? turn
+      : "the calling turn does not own this Deep Work capability";
   }
-  const running = host.listRunningTurns().filter((turn) => turn.status === "running" && turn.threadKey && matchesWorkspace(turn));
+  if (turn?.status === "running" && turn.threadKey && !turn.workspaceCapability) return turn;
+  const running = host.listRunningTurns().filter((turn) => turn.status === "running" && turn.threadKey && !turn.workspaceCapability);
   const onPageThread = running.filter((turn) => parseCompanionThreadKey(turn.threadKey)?.storePath === pagePath);
   if (onPageThread.length === 1) return onPageThread[0];
   const mentioning = running.filter((turn) => turn.appContext.includes(pagePath) || turn.pageContext.includes(pagePath));
@@ -660,9 +700,6 @@ function resolveSourceTurn(host: CompanionWakeHost, pagePath: string, turnId?: s
 export async function registerCellRunWake(input: RegisterCellRunWakeInput): Promise<RegisterCellRunWakeResult> {
   await ensureLoaded();
   const s = state();
-  for (const existing of s.wakes.values()) {
-    if (existing.runId === input.handoff.runId && isOpen(existing.status)) return { wake: toView(existing) };
-  }
   const host = config().host;
   if (!host) return { wake: null, reason: "the companion host is unavailable in this process" };
   if (input.workspaceCapability) workspaceRequestFromValue(input.workspaceCapability);
@@ -670,8 +707,14 @@ export async function registerCellRunWake(input: RegisterCellRunWakeInput): Prom
   if (typeof turn === "string") return { wake: null, reason: turn };
   const address = parseCompanionThreadKey(turn.threadKey);
   if (!address) return { wake: null, reason: "the calling companion thread has no valid store address" };
-  if (input.workspaceCapability && address.storePath !== input.workspaceCapability) {
+  if (address.storePath.startsWith("dwc_") && address.storePath !== input.workspaceCapability) {
     return { wake: null, reason: "the calling companion thread does not own this Deep Work workspace" };
+  }
+  for (const existing of s.wakes.values()) {
+    if (existing.runId !== input.handoff.runId) continue;
+    return existing.sourceTurnId === turn.turnId
+      ? { wake: toView(existing) }
+      : { wake: null, reason: "the cell run belongs to another Companion turn" };
   }
 
   const now = Date.now();
@@ -729,10 +772,11 @@ export async function cancelCellRunWake(wakeId: string, options: { interrupt?: b
   await ensureLoaded();
   const record = state().wakes.get(wakeId);
   if (!record) throw new VaultError("WAKE_NOT_FOUND", `No Jupyter cell wake ${wakeId}.`, 404);
-  if (!isOpen(record.status) || record.resumeTurnId) {
+  if (!isOpen(record.status) || record.resumeTurnId || state().deliveringStores.get(record.storePath) === wakeId) {
     throw new VaultError("WAKE_NOT_PENDING", `Wake ${wakeId} is already ${record.status}.`, 409);
   }
   clearWatch(wakeId);
+  record.status = "cancelled";
   let error: string | null = null;
   if (options.interrupt) {
     try {
@@ -751,6 +795,7 @@ export function __configureCellRunWakesForTesting(overrides: Partial<WakeConfig>
   for (const wakeId of [...s.timers.keys(), ...s.unsubscribers.keys()]) clearWatch(wakeId);
   s.wakes.clear();
   s.settling.clear();
+  s.deliveringStores.clear();
   s.loaded = null;
   s.config = overrides ?? {};
 }

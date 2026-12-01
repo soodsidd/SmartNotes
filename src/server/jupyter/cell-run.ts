@@ -90,6 +90,7 @@ interface CellRunRecord {
   socket: WebSocketLike | null;
   timers: Set<NodeJS.Timeout>;
   waiters: Set<() => void>;
+  startedListeners: Set<() => void>;
   /** SN-381: nbformat outputs for the saved notebook (raw text, rich bundles, bounded). */
   outputs: NotebookOutput[];
   outputBytes: number;
@@ -425,6 +426,7 @@ function finish(record: CellRunRecord, status: CellRunStatus, failure?: { code: 
   record.status = status;
   record.failure = failure ?? null;
   record.finishedAt = Date.now();
+  record.startedListeners.clear();
   for (const timer of record.timers) clearTimeout(timer);
   record.timers.clear();
   const socket = record.socket;
@@ -450,6 +452,13 @@ function finish(record: CellRunRecord, status: CellRunStatus, failure?: { code: 
     for (const waiter of record.waiters) waiter();
     record.waiters.clear();
   })();
+}
+
+function markRunning(record: CellRunRecord): void {
+  if (record.status !== "queued") return;
+  record.status = "running";
+  for (const listener of record.startedListeners) listener();
+  record.startedListeners.clear();
 }
 
 function finalizeFromReply(record: CellRunRecord): void {
@@ -536,7 +545,7 @@ function handleMessage(record: CellRunRecord, raw: unknown): void {
   if (msg.channel !== "iopub") return;
   switch (type) {
     case "status":
-      if (content.execution_state === "busy" && record.status === "queued") record.status = "running";
+      if (content.execution_state === "busy") markRunning(record);
       if (content.execution_state === "idle") {
         record.idle = true;
         maybeFinish(record);
@@ -544,7 +553,7 @@ function handleMessage(record: CellRunRecord, raw: unknown): void {
       break;
     case "execute_input":
       if (typeof content.execution_count === "number") record.executionCount = content.execution_count;
-      if (record.status === "queued") record.status = "running";
+      markRunning(record);
       break;
     case "stream":
       appendStream(record, String(content.name ?? "stdout"), joinText(content.text));
@@ -747,9 +756,25 @@ function finishedHint(payload: JupyterCellRunPayload): string {
 
 function stillRunningHint(payload: JupyterCellRunPayload, awaitMs: number): string {
   return [
-    `Cell is still ${payload.status} after ${Math.round(awaitMs / 1000)}s; the kernel keeps executing it.`,
+    `Cell is still ${payload.status} after ${Math.round(awaitMs / 1000)}s.`,
     `Do not re-run this cell. Report runId ${payload.runId} (cellId ${payload.cell.cellId ?? "none"}) to the owner.`,
   ].join(" ");
+}
+
+function checkCellRunInProgress(identity: string, cell: { cellId: string | null; index: number }): void {
+  for (const existing of runs().values()) {
+    if (
+      !isTerminal(existing.status) &&
+      existing.identity === identity &&
+      (existing.cellId && cell.cellId ? existing.cellId === cell.cellId : existing.index === cell.index)
+    ) {
+      throw new VaultError(
+        "JUPYTER_RUN_IN_PROGRESS",
+        `Cell ${cell.index} is already ${existing.status} as runId ${existing.runId} (submitted ${new Date(existing.startedAt).toISOString()}). Wait for it instead of re-running.`,
+        409
+      );
+    }
+  }
 }
 
 /**
@@ -766,19 +791,7 @@ export async function runJupyterCell(input: RunJupyterCellInput, deps: RunJupyte
   const cell = await (deps.readCell ?? readNotebookCellForRun)({ path: input.path, index: input.index, cellId: input.cellId });
   const identity = deps.identity ?? cell.path;
 
-  for (const existing of runs().values()) {
-    if (
-      !isTerminal(existing.status) &&
-      existing.identity === identity &&
-      (existing.cellId && cell.cellId ? existing.cellId === cell.cellId : existing.index === cell.index)
-    ) {
-      throw new VaultError(
-        "JUPYTER_RUN_IN_PROGRESS",
-        `Cell ${cell.index} is already running as runId ${existing.runId} (started ${new Date(existing.startedAt).toISOString()}). Wait for it instead of re-running.`,
-        409
-      );
-    }
-  }
+  checkCellRunInProgress(identity, cell);
 
   const server = await (deps.resolveServer ?? resolveLiveNotebookServer)(cell.path);
   const kernelId = await findNotebookKernel(server);
@@ -789,6 +802,13 @@ export async function runJupyterCell(input: RunJupyterCellInput, deps: RunJupyte
 
   const clientSession = crypto.randomUUID();
   const socket = await openChannels(server, kernelId, clientSession, WebSocketImpl);
+  // Another caller can reserve the same cell while this connection opens.
+  try {
+    checkCellRunInProgress(identity, cell);
+  } catch (error) {
+    socket.close();
+    throw error;
+  }
 
   pruneRuns();
   const record: CellRunRecord = {
@@ -817,6 +837,7 @@ export async function runJupyterCell(input: RunJupyterCellInput, deps: RunJupyte
     socket,
     timers: new Set(),
     waiters: new Set(),
+    startedListeners: new Set(),
     outputs: [],
     outputBytes: 0,
     workspace: deps.workspace ?? null,
@@ -930,27 +951,32 @@ export function getJupyterCellRun(runId: string): JupyterCellRunPayload | null {
 }
 
 /**
- * SN-377: call `listener` once when the run reaches a terminal state (or
- * immediately if it already has). Returns an unsubscribe function. Returns
+ * Observe the start of a queued run and deliver its settled result once,
+ * including when it has already finished. Returns an unsubscribe function or
  * null when the run is unknown to this process (e.g. after a server restart).
  */
-export function onJupyterCellRunSettled(runId: string, listener: (payload: JupyterCellRunPayload) => void): (() => void) | null {
+export function watchJupyterCellRun(runId: string, listeners: {
+  onRunning(): void;
+  onSettled(payload: JupyterCellRunPayload): void;
+}): (() => void) | null {
   const record = runs().get(runId);
   if (!record) return null;
-  if (isTerminal(record.status)) {
-    void (record.settled ?? Promise.resolve()).then(() => listener(toPayload(record)));
-    return () => undefined;
-  }
   let active = true;
   const waiter = () => {
     if (!active) return;
     active = false;
-    listener(toPayload(record));
+    listeners.onSettled(toPayload(record));
   };
-  record.waiters.add(waiter);
+  if (isTerminal(record.status)) {
+    void (record.settled ?? Promise.resolve()).then(waiter);
+  } else {
+    record.waiters.add(waiter);
+    if (record.status === "queued") record.startedListeners.add(listeners.onRunning);
+  }
   return () => {
     active = false;
     record.waiters.delete(waiter);
+    record.startedListeners.delete(listeners.onRunning);
   };
 }
 

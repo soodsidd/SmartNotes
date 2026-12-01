@@ -129,19 +129,24 @@ describe("SN-377 cell wake selection", () => {
 describe("SN-377 Waiting for cell… transcript row", () => {
   it("renders the waiting row with note and owner cancel actions", () => {
     const onCancelCellWake = jest.fn();
-    renderCompanion({
-      cellWakes: selectThreadCellWakeItems([wake()], { storePath: PAGE_A, scopeKey: "whole" }),
+    const thread = { storePath: PAGE_A, scopeKey: "whole" };
+    const { rerender, props } = renderCompanion({
+      cellWakes: selectThreadCellWakeItems([wake({ runStatus: "queued" })], thread),
       onCancelCellWake,
     });
 
     const row = screen.getByTestId("ai-cell-wake");
     expect(row.getAttribute("role")).toBe("status");
-    expect(row.getAttribute("data-wake-state")).toBe("waiting");
-    expect(row.textContent).toContain("Waiting for cell…");
+    expect(row.getAttribute("data-wake-state")).toBe("queued");
+    expect(row.textContent).toContain("Cell queued");
     expect(row.textContent).toContain("Cell 2 (slow-1)");
     expect(row.textContent).toContain("Note: summarize the loss");
     // Replaces the empty-conversation placeholder.
     expect(screen.queryByText(/Ask anything/)).toBeNull();
+
+    rerender(<AiSidebar {...props} cellWakes={selectThreadCellWakeItems([wake({ runStatus: "running" })], thread)} />);
+    expect(row.getAttribute("data-wake-state")).toBe("running");
+    expect(row.textContent).toContain("Cell running");
 
     fireEvent.click(screen.getByTestId("ai-cell-wake-stop"));
     fireEvent.click(screen.getByTestId("ai-cell-wake-interrupt"));

@@ -13,6 +13,7 @@ import {
   __flushCellRunWakesForTesting,
   cancelCellRunWake,
   listCellRunWakes,
+  registerCellRunWake,
   type CompanionTurnInfo,
   type CompanionWakeHost,
 } from "@/server/jupyter/cell-run-wake";
@@ -20,15 +21,19 @@ import { issueWorkspaceCapability, resetWorkspaceCapabilitiesForTesting } from "
 import { __resetForTesting } from "@/server/jupyter/runtime";
 import { readWorkspaceCompanion, writeWorkspaceCompanion } from "@/server/jupyter/workspace-state";
 import { resolveProjectWorkspace } from "@/server/jupyter/workspace-root";
+import { readCompanionSessions, saveCompanionSessions } from "@/server/vault/pages";
 
 const BASE = "/api/jupyter/proxy/project-test/";
 const TOKEN = "project-token";
 const KERNEL = "project-kernel";
+const HOST_PAGE = "Notebook/Section/analysis.html";
+const QUEUED_CODE = "raise ValueError('queued failure')";
 const NOTEBOOK = {
   cells: [
     { id: "quick", cell_type: "code", source: ["print('quick')"], outputs: [], metadata: {}, execution_count: null },
     { id: "slow", cell_type: "code", source: ["train()"], outputs: [], metadata: {}, execution_count: null },
     { id: "plot", cell_type: "code", source: ["plot()"], outputs: [{ output_type: "stream", name: "stdout", text: "old\n" }], metadata: {}, execution_count: 3 },
+    { id: "queued", cell_type: "code", source: [QUEUED_CODE], outputs: [], metadata: {}, execution_count: null },
   ],
   metadata: {}, nbformat: 4, nbformat_minor: 5,
 };
@@ -41,6 +46,8 @@ async function fakeJupyter() {
   const sockets = new Set<ServerSocket>();
   const executions: string[] = [];
   const finishers = new Map<string, () => void>();
+  const queued: Array<() => void> = [];
+  let busy = false;
   let interrupts = 0;
   const server = http.createServer((req, res) => {
     res.setHeader("Connection", "close");
@@ -49,7 +56,7 @@ async function fakeJupyter() {
     if (url.pathname === `${BASE}api/status`) return void res.end("{}");
     if (url.pathname === `${BASE}api/sessions`) {
       res.setHeader("Content-Type", "application/json");
-      return void res.end(JSON.stringify([{ path: "analysis.ipynb", kernel: { id: KERNEL, execution_state: "idle" } }]));
+      return void res.end(JSON.stringify([{ path: "analysis.ipynb", kernel: { id: KERNEL, execution_state: busy ? "busy" : "idle" } }]));
     }
     if (url.pathname === `${BASE}api/kernels/${KERNEL}/interrupt` && req.method === "POST") {
       interrupts += 1;
@@ -74,17 +81,30 @@ async function fakeJupyter() {
         const send = (channel: string, type: string, content: Record<string, unknown>) => {
           if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(reply(request, channel, type, content)));
         };
-        send("iopub", "status", { execution_state: "busy" });
         const finish = () => {
           if (source === "plot()") {
             send("iopub", "display_data", { data: { "image/png": "iVBORw0KGgo=", "text/plain": "<Figure>" }, metadata: { "image/png": { width: 4 } } });
           }
-          send("iopub", "stream", { name: "stdout", text: `${source} done\n` });
-          send("shell", "execute_reply", { status: "ok", execution_count: 1 });
+          if (source === QUEUED_CODE) {
+            const error = { ename: "ValueError", evalue: "queued failure", traceback: ["ValueError: queued failure"] };
+            send("iopub", "error", error);
+            send("shell", "execute_reply", { ...error, status: "error", execution_count: 2 });
+          } else {
+            send("iopub", "stream", { name: "stdout", text: `${source} done\n` });
+            send("shell", "execute_reply", { status: "ok", execution_count: 1 });
+          }
           send("iopub", "status", { execution_state: "idle" });
+          busy = false;
+          queued.shift()?.();
         };
-        if (source === "train()") finishers.set(source, finish);
-        else finish();
+        const start = () => {
+          busy = true;
+          send("iopub", "status", { execution_state: "busy" });
+          if (source === "train()" || source === QUEUED_CODE) finishers.set(source, finish);
+          else finish();
+        };
+        if (busy) queued.push(start);
+        else start();
       });
     });
   });
@@ -152,7 +172,7 @@ describe("SN-378 Deep Work notebook execution", () => {
       status: "ready", frameOrigins: [], startedAt: new Date().toISOString(),
     });
     source = {
-      turnId: crypto.randomUUID(), status: "running", threadKey: `${capability}::whole", workspaceCapability: capability, provider: "codex", model: "test",
+      turnId: crypto.randomUUID(), status: "running", threadKey: `${capability}::whole`, workspaceCapability: capability, provider: "codex", model: "test",
       appContext: `Smart Notes Deep Work operating context:\n- workspaceCapability: ${capability}\n- Active repository-relative file: analysis.ipynb\n- Deep Work notebook run: enabled.\n- companionTurnId: PLACEHOLDER\n\nHost-side Deep Work connection (server-authoritative):`,
       pageContext: "notebook context",
     };
@@ -255,6 +275,65 @@ describe("SN-378 Deep Work notebook execution", () => {
     expect(denied.status).toBe(403);
     expect(denied.body.code).toBe("WORKSPACE_NOTEBOOK_RUN_UNAVAILABLE");
     expect(fake.executions).toHaveLength(1);
+  });
+
+  it("parks both a running and queued cell on a page-bound Deep Work thread and delivers each once", async () => {
+    source.threadKey = `${HOST_PAGE}::page_tree`;
+    await fs.mkdir(path.dirname(path.join(state, HOST_PAGE)), { recursive: true });
+    await fs.writeFile(path.join(state, HOST_PAGE), "---\ntitle: Analysis\n---\n", "utf8");
+    await saveCompanionSessions(HOST_PAGE, {
+      page_tree: { messages: [{ id: "u1", role: "user", content: "Run both cells" }] },
+    });
+    const running = (await post("analysis.ipynb", "slow")).body.result;
+    const queued = (await post("analysis.ipynb", "queued")).body.result;
+    expect(running.run.status).toBe("running");
+    expect(queued.run.status).toBe("queued");
+    expect(running.wake).toMatchObject({ status: "pending" });
+    expect(queued.wake).toMatchObject({ status: "pending" });
+    expect((await listCellRunWakes()).map(({ storePath, scopeKey }) => ({ storePath, scopeKey })))
+      .toEqual(Array(2).fill({ storePath: HOST_PAGE, scopeKey: "page_tree" }));
+    expect((await listCellRunWakes()).map(({ runStatus }) => runStatus)).toEqual(["running", "queued"]);
+    expect((await post("analysis.ipynb", "queued")).body.code).toBe("JUPYTER_RUN_IN_PROGRESS");
+
+    const wakeInput = {
+      handoff: queued.handoff, runStartedAt: queued.run.startedAt, turnId: source.turnId, workspaceCapability: capability,
+    };
+    source.workspaceCapability = null;
+    // Even matching prompt text and an existing run/wake confer no authority.
+    await expect(registerCellRunWake(wakeInput)).resolves.toMatchObject({ wake: null });
+    source.workspaceCapability = capability;
+    await expect(registerCellRunWake(wakeInput)).resolves.toMatchObject({ wake: { wakeId: queued.wake.wakeId } });
+
+    fake.finishers.get("train()")!();
+    await waitFor(async () => emitted.some(({ event, data }) =>
+      event === "companion_cell_wake" && data.wakeId === queued.wake.wakeId && data.runStatus === "running"
+    ));
+    fake.finishers.get(QUEUED_CODE)!();
+    await waitFor(async () => (await listCellRunWakes()).every((wake) => wake.status === "resuming"));
+    expect(host.started).toHaveLength(0);
+    let resumeBusy = false;
+    const isThreadBusy = host.isThreadBusy;
+    jest.spyOn(host, "isThreadBusy").mockImplementation((key) => resumeBusy || isThreadBusy(key));
+    const startHostTurn = host.startHostTurn;
+    jest.spyOn(host, "startHostTurn").mockImplementation(async (input) => {
+      resumeBusy = true;
+      return startHostTurn(input);
+    });
+    source.status = "completed";
+    await waitFor(async () => (await listCellRunWakes()).some((wake) => wake.status === "resumed"));
+    expect(host.started).toHaveLength(1);
+    resumeBusy = false;
+    await waitFor(async () => (await listCellRunWakes()).every((wake) => wake.status === "resumed"));
+    expect(fake.executions).toEqual(["train()", QUEUED_CODE]);
+    expect(host.started.map(({ threadKey }) => threadKey)).toEqual([source.threadKey, source.threadKey]);
+    for (const [result, output] of [[running, "train() done"], [queued, "ValueError: queued failure"]]) {
+      const delivered = host.started.filter(({ message }) => message.includes(result.run.runId));
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0].message).toContain(output);
+    }
+    const session = (await readCompanionSessions(HOST_PAGE)).scopes.page_tree as { messages: Array<{ id: string }> };
+    expect(session.messages.filter(({ id }) => id.startsWith("wake-user-"))).toHaveLength(2);
+    expect((await readWorkspaceCompanion({ rootPath: root, requestedAccess: "editable" })).scopes).toEqual({});
   });
 
   it("rejects cell execution from a read-only Deep Work capability", async () => {

@@ -276,7 +276,7 @@ describe("Jupyter cell-run wake (SN-377)", () => {
     expect(persisted.wakes).toHaveLength(1);
     expect(persisted.wakes[0]).toMatchObject({ wakeId: wake.wakeId, status: "pending", appContext: expect.any(String) });
     expect((wake as any).appContext).toBeUndefined();
-    expect(emitted.at(-1)).toMatchObject({ wakeId: wake.wakeId, status: "pending" });
+    expect(emitted.at(-1)).toMatchObject({ wakeId: wake.wakeId, status: "pending", runStatus: "running" });
   });
 
   it("on complete waits for the parked turn to finish, then appends a bounded wake and resumes the same thread", async () => {
@@ -439,6 +439,35 @@ describe("Jupyter cell-run wake (SN-377)", () => {
     const wake = await waitFor(async () => (await listCellRunWakes()).find((entry) => entry.status === "resumed"));
     expect(wake.outcome).toBe("lost");
     expect(host.started[0].message).toContain("Smart Notes restarted while waiting");
+  });
+
+  it.each([false, true])("recovers a persisted completion without duplicating its transcript entry (turn accepted: %s)", async (accepted) => {
+    const source = host.addTurn(THREAD_A);
+    await runSlow({ cellId: "slow-1", _companionTurnId: source.turnId });
+    source.status = "completed";
+    fake.finishers.get("train()")!();
+    const delivered = await waitFor(async () => (await listCellRunWakes()).find((wake) => wake.status === "resumed"));
+    await __flushCellRunWakesForTesting();
+    const first = host.started[0];
+    if (accepted) host.turns.get(first.turnId)!.status = "completed";
+    else host.turns.delete(first.turnId);
+
+    // Model a crash after transcript append, before recording resume success.
+    const wakeFile = path.join(stateDir, cellWakeFileName(vaultRoot, undefined));
+    const saved = JSON.parse(await fs.readFile(wakeFile, "utf8"));
+    Object.assign(saved.wakes[0], {
+      status: "resuming", resumeTurnId: null, resumeUserMessageId: null, resumeAssistantMessageId: null,
+    });
+    await fs.writeFile(wakeFile, JSON.stringify(saved), "utf8");
+    __configureCellRunWakesForTesting({ host, pollMs: 10, graceMs: 0 });
+
+    const recovered = await waitFor(async () => (await listCellRunWakes()).find((wake) => wake.status === "resumed"));
+    expect(recovered.resumeTurnId).toBe(delivered.resumeTurnId);
+    expect(host.started).toHaveLength(accepted ? 1 : 2);
+    expect(host.started.at(-1)).toMatchObject({ turnId: first.turnId, message: first.message });
+    const session = (await readCompanionSessions(PAGE_PATH)).scopes.whole as { messages: Array<{ id: string }> };
+    expect(session.messages.map(({ id }) => id)).toEqual([delivered.resumeUserMessageId, delivered.resumeAssistantMessageId]);
+    expect(fake.executeRequests).toHaveLength(1);
   });
 
   it("keeps one wake file per instance (vault root + listen port) so previews never load production wakes", async () => {

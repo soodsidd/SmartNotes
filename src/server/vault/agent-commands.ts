@@ -1850,8 +1850,8 @@ async function runJupyterCommand(action: string, args: Record<string, unknown>):
             ...result,
             wake: { wakeId: wake.wakeId, status: wake.status, timeoutAt: wake.timeoutAt },
             hint: [
-              `Cell is still running (runId ${result.handoff.runId}). Smart Notes registered a wake (${wake.wakeId}) on this companion thread.`,
-              "END YOUR TURN NOW: briefly tell the owner the cell is still running and that you will continue automatically when it finishes",
+              `Cell is still ${result.run.status} (runId ${result.handoff.runId}). Smart Notes registered a wake (${wake.wakeId}) on this companion thread.`,
+              `END YOUR TURN NOW: briefly tell the owner the cell is ${result.run.status} and that you will continue automatically when it finishes`,
               `(wake timeout ${minutes} min). Do not poll, sleep, or call jupyter_cell_run / jupyter_notebook_context to check on it —`,
               "Smart Notes starts a new turn on this thread with the run status, outputs, and your note when the kernel finishes.",
             ].join(" "),
@@ -1865,7 +1865,7 @@ async function runJupyterCommand(action: string, args: Record<string, unknown>):
         data: {
           ...result,
           wake: null,
-          hint: `${result.hint} No auto-resume wake was registered (${registered.reason}); do not poll for it — end your turn and tell the owner the cell is still running.`,
+          hint: `${result.hint} No auto-resume wake was registered (${registered.reason}); do not poll for it — end your turn and tell the owner the cell is ${result.run.status}.`,
         },
       };
     }
