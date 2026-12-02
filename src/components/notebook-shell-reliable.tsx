@@ -354,8 +354,11 @@ import {
 } from "@/lib/api/companion";
 import {
   cancelCompanionCellWake,
+  cellWakeReplyError,
   companionCellWakeIndicatorTurnId,
   fetchCompanionCellWakes,
+  getCompanionCellWakeResume,
+  isCellWakeReply,
   isCompanionCellWakeWaiting,
   selectThreadCellWakeItems,
   upsertCompanionCellWake,
@@ -1404,6 +1407,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   const [cancellingCellWakeIds, setCancellingCellWakeIds] = React.useState<string[]>([]);
   const [cellWakeErrors, setCellWakeErrors] = React.useState<Record<string, string>>({});
   const cellWakeEventRef = React.useRef<((wake: CompanionCellWake) => void) | null>(null);
+  const recoveringCellWakeIdsRef = React.useRef(new Set<string>());
   // SN-432: Companion page_reveal. The socket effect forwards requests here;
   // the handler (bound after openPage) runs open-then-scroll and answers.
   const companionRevealRef = React.useRef<((payload: unknown) => void) | null>(null);
@@ -2211,12 +2215,12 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   // app was closed) we reconcile the final message from the durable run record
   // (GET /api/chat/sessions/:id) and clear the pointer.
   const reattachOrReconcileTurn = React.useCallback(
-    async (path: string, scopeKey: string, pointer: CompanionActiveTurn) => {
+    async (path: string, scopeKey: string, pointer: CompanionActiveTurn, canRecover?: () => boolean) => {
       // SN-202: "still on this thread" is a function of the resolved store
       // identity, not the raw active page — a shared page_tree thread stays
       // current across any page under its subtree root.
       const stillOnScope = () =>
-        companionStorePathRef.current === path && companionScopeKeyRef.current === scopeKey;
+        companionStorePathRef.current === path && companionScopeKeyRef.current === scopeKey && (canRecover?.() ?? true);
       const workspaceQuery = workspaceCapability
         ? `&workspace=${encodeURIComponent(workspaceCapability)}&thread_key=${encodeURIComponent(`${path}::${scopeKey}`)}`
         : "";
@@ -2324,7 +2328,8 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
                 .reverse()
                 .find((message) => message.role === "assistant" || message.role === "system")
             : null;
-          finalContent = lastMeaningful?.content ?? "";
+          const isCompletedWake = isCellWakeReply(pointer.assistantMessageId) && terminalStatus === "completed";
+          finalContent = isCompletedWake && lastMeaningful?.role !== "assistant" ? "" : lastMeaningful?.content ?? "";
         }
       } catch {
         sessionsOk = false;
@@ -2346,7 +2351,8 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       let reconciledMessages: AiSidebarMessage[] | null = null;
       if (stillOnScope()) {
         const { isFailure, note } = describeTerminalTurnStatus(terminalStatus);
-        const reconciledContent = finalContent || (isFailure ? note : "");
+        const wakeError = cellWakeReplyError(pointer.assistantMessageId, terminalStatus, finalContent);
+        const reconciledContent = finalContent || (isFailure && !wakeError ? note : "");
         aiMessagesBindingKeyRef.current = `${path}::${scopeKey}`;
         setAiMessages((current) => {
           const patch = (message: AiSidebarMessage): AiSidebarMessage => ({
@@ -2355,14 +2361,14 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
             isStreaming: false,
             resumeTurnId,
             continuityNotice,
-            errorMessage: isFailure && !finalContent ? reconciledContent : message.errorMessage ?? null,
+            errorMessage: wakeError || (isFailure && !finalContent ? reconciledContent : message.errorMessage ?? null),
           });
           let next: AiSidebarMessage[];
           if (current.some((message) => message.id === pointer.assistantMessageId)) {
             next = current.map((message) =>
               message.id === pointer.assistantMessageId ? patch(message) : message
             );
-          } else if (!reconciledContent) {
+          } else if (!reconciledContent && !wakeError) {
             next = current;
           } else {
             next = [
@@ -2422,13 +2428,10 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     [clearCompanionActiveTurnPointer, isCompanionThreadViewedNow, saveCompanionThread, workspaceCapability]
   );
 
-  // SN-377: apply one Jupyter cell wake update. A waiting wake pulses its
-  // thread's SN-373 sidebar dot; a resumed wake hands the dot to the host-started
-  // resume turn and, when that thread is on screen, adds the wake message and
-  // reattaches through the normal SN-132 durable-pointer path. Off-screen
-  // threads need nothing more: reattach discovery finds the pointer on return.
+  // A resumed wake from either the socket or reconnect list can hand off to
+  // durable-turn recovery. Off-screen threads recover on return.
   const applyCellWakeUpdate = React.useCallback(
-    (wake: CompanionCellWake, options: { reattach?: boolean } = {}) => {
+    (wake: CompanionCellWake, options: { reattach?: boolean; fromSocket?: boolean } = {}) => {
       setCompanionCellWakes((current) => upsertCompanionCellWake(current, wake));
       const thread = { storePath: wake.storePath, scopeKey: wake.scopeKey };
       const wakeTurnId = companionCellWakeIndicatorTurnId(wake.wakeId);
@@ -2436,30 +2439,33 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         setCompanionThreadIndicators((current) => markCompanionThreadWorking(current, { ...thread, turnId: wakeTurnId }));
         return;
       }
-      if (wake.status !== "resumed" || !wake.resumeTurnId) {
-        setCompanionThreadIndicators((current) => clearCompanionThreadTurn(current, wakeTurnId));
-        return;
-      }
+      setCompanionThreadIndicators((current) => clearCompanionThreadTurn(current, wakeTurnId));
       const resumeTurnId = wake.resumeTurnId;
-      if (!options.reattach) {
-        return;
+      if (wake.status !== "resumed" || !resumeTurnId || !options.reattach) return;
+      if (options.fromSocket) {
+        setCompanionThreadIndicators((current) =>
+          markCompanionThreadWorking(current, { ...thread, turnId: resumeTurnId })
+        );
       }
-      setCompanionThreadIndicators((current) =>
-        markCompanionThreadWorking(clearCompanionThreadTurn(current, wakeTurnId), { ...thread, turnId: resumeTurnId })
-      );
+      const isDisplayed = () =>
+        companionStorePathRef.current === wake.storePath && companionScopeKeyRef.current === wake.scopeKey;
+      const canRecover = () => {
+        const active = activeTurnIdRef.current;
+        return active !== resumeTurnId && (!active || active === wake.sourceTurnId);
+      };
+      const recovering = recoveringCellWakeIdsRef.current;
+      if ((!isDisplayed() && !options.fromSocket) || recovering.has(wake.wakeId)) return;
+      recovering.add(wake.wakeId);
       void (async () => {
         const sidecar = await fetchCompanionSessions(wake.storePath).catch(() => null);
         if (!sidecar) return;
         // Keep the cached sidecar current so a later transcript flush preserves the new pointer.
         if (companionPageRef.current === wake.storePath) companionSidecarRef.current = sidecar;
-        if (companionStorePathRef.current !== wake.storePath || companionScopeKeyRef.current !== wake.scopeKey) return;
-        const pointer = getCompanionActiveTurn(sidecar, wake.scopeKey);
-        if (!pointer || pointer.turnId !== resumeTurnId || activeTurnIdRef.current === resumeTurnId) return;
-        const wakeMessages = fromStoredCompanionMessages(
-          (getCompanionScopeSession(sidecar, wake.scopeKey)?.messages ?? []).filter(
-            (message) => message.id === wake.resumeUserMessageId
-          )
-        );
+        if (!isDisplayed() || !canRecover()) return;
+        const resume = getCompanionCellWakeResume(wake, sidecar);
+        if (!resume) return;
+        const { pointer, messages } = resume;
+        const wakeMessages = fromStoredCompanionMessages(messages);
         if (wakeMessages.length > 0) {
           setAiMessages((current) => {
             if (current.some((message) => message.id === wake.resumeUserMessageId)) return current;
@@ -2468,25 +2474,24 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
             return next;
           });
         }
-        await reattachOrReconcileTurn(wake.storePath, wake.scopeKey, pointer);
-      })();
+        await reattachOrReconcileTurn(wake.storePath, wake.scopeKey, pointer, canRecover);
+      })().finally(() => recovering.delete(wake.wakeId));
     },
     [reattachOrReconcileTurn]
   );
 
-  const syncCompanionCellWakes = React.useCallback(async () => {
+  const syncCompanionCellWakes = React.useCallback(async (options: { reattach?: boolean } = {}) => {
     const wakes = await fetchCompanionCellWakes().catch(() => null);
     if (!wakes) return;
     setCompanionCellWakes(wakes);
     for (const wake of wakes) {
-      // A list sync never reattaches; durable-pointer discovery owns cold return.
-      applyCellWakeUpdate(wake);
+      applyCellWakeUpdate(wake, options);
     }
   }, [applyCellWakeUpdate]);
 
   React.useEffect(() => {
-    cellWakeEventRef.current = (wake) => applyCellWakeUpdate(wake, { reattach: true });
-    cellWakeSyncRef.current = () => void syncCompanionCellWakes();
+    cellWakeEventRef.current = (wake) => applyCellWakeUpdate(wake, { reattach: true, fromSocket: true });
+    cellWakeSyncRef.current = () => void syncCompanionCellWakes({ reattach: true });
   }, [applyCellWakeUpdate, syncCompanionCellWakes]);
 
   React.useEffect(() => {
@@ -2937,7 +2942,9 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
           workingStatus: undefined,
           resumeTurnId: typeof payload.resume_turn_id === "string" ? payload.resume_turn_id : undefined,
           errorMessage:
-            isFailure && !message.content.trim() ? failureNote : message.errorMessage ?? null,
+            message.errorMessage ||
+            cellWakeReplyError(assistantMessageId, status, message.content) ||
+            (isFailure && !message.content.trim() ? failureNote : null),
           modelLabel:
             (typeof payload.model === "string" && payload.model.trim()) ||
             (typeof payload.provider === "string" && payload.provider.trim()) ||
@@ -7891,7 +7898,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   const displayedCellWakes = selectThreadCellWakeItems(
     companionCellWakes,
     { storePath: companionStorePath, scopeKey: companionScopeKey },
-    { cancelling: cancellingCellWakeIds, errors: cellWakeErrors }
+    { cancelling: cancellingCellWakeIds, errors: cellWakeErrors, messages: displayedAiMessages }
   );
   // One shared prop bundle and one AiSidebar element serve every shell presentation.
   const companionProps = {

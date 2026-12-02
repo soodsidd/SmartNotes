@@ -874,8 +874,9 @@ function CellWakeRow({ wake, mobile, onCancel }: {
 }) {
   const started = formatWakeClock(wake.startedAt);
   const timeout = formatWakeClock(wake.timeoutAt);
-  const wakeState = wake.resuming ? "resuming" : wake.runStatus ?? "waiting";
+  const wakeState = wake.failed ? "failed" : wake.resuming ? "resuming" : wake.runStatus ?? "waiting";
   const label = {
+    failed: "Cell follow-up unavailable",
     resuming: "Cell finished — resuming…",
     queued: "Cell queued",
     running: "Cell running",
@@ -886,18 +887,20 @@ function CellWakeRow({ wake, mobile, onCancel }: {
       className="flex items-start gap-2 rounded border border-border bg-muted/45 px-2.5 py-2 text-[11px]"
       data-testid="ai-cell-wake" data-wake-id={wake.wakeId}
       data-wake-state={wakeState}>
-      <span aria-hidden="true" className="mt-1 size-2 shrink-0 rounded-full bg-muted-foreground/70 animate-pulse motion-reduce:animate-none" />
+      <span aria-hidden="true" className={cn("mt-1 size-2 shrink-0 rounded-full", wake.failed
+        ? "bg-destructive"
+        : "bg-muted-foreground/70 animate-pulse motion-reduce:animate-none")} />
       <div className="min-w-0 flex-1">
         <p className="font-medium text-foreground">{label}</p>
         <p className="text-muted-foreground">
           {wake.cellLabel}{started ? ` · submitted ${started}` : ""}
-          {!wake.resuming && timeout ? ` · gives up at ${timeout}` : ""}
-          {" · the companion continues automatically when it finishes."}
+          {!wake.failed && !wake.resuming && timeout ? ` · gives up at ${timeout}` : ""}
+          {!wake.failed ? " · the companion continues automatically when it finishes." : ""}
         </p>
         {wake.note ? <p className="truncate text-muted-foreground" title={wake.note}>Note: {wake.note}</p> : null}
         {wake.error ? <p className="text-destructive">{wake.error}</p> : null}
       </div>
-      {!wake.resuming && onCancel ? (
+      {!wake.failed && !wake.resuming && onCancel ? (
         <div className="flex shrink-0 gap-1">
           <Button type="button" variant="ghost" size="xs" className={cn(mobile && "min-h-11")}
             disabled={wake.cancelling} onClick={() => onCancel(wake.wakeId, false)} data-testid="ai-cell-wake-stop">

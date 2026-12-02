@@ -1488,6 +1488,12 @@ The owner edits these shortcuts under **Companion → AI Settings → Quick prom
 
 The wake attaches to the accepted `thread_key` and listens to the run that was already submitted. A queued-to-running event comes from the matching kernel request and requires no client polling. On completion, the host waits for the thread to become idle, appends one bounded result message, and writes the durable turn pointer used by normal Companion reattach. Wake deliveries to the same conversation store are serialized. The result and stable wake-derived IDs let a restart recover an interrupted delivery without appending or starting it again. If the server restarts before seeing completion, the wake reports that the result was lost. Existing timeout and owner cancellation controls still apply.
 
+**Cell-run wake recovery (SN-437).** When the connection drops as a cell finishes, reconnecting restores the automatic follow-up in the same Companion thread. If Companion cannot follow up, the conversation shows why.
+
+The Workshop trace showed that the host accepted the wake and Codex resumed its existing session while the browser socket was disconnected. The wake-list refresh cleared the waiting row without reattaching to the follow-up. The next owner send superseded that still-running turn, which explains the transcript fallback on that later send. Reconnect now applies resumed wakes from the list through the same durable-pointer recovery as live events. It replays an active turn or recovers its saved reply for the displayed thread. A wake must match the current pointer before it can attach.
+
+If delivery fails before a turn starts, Smart Notes writes an assistant note under the wake's stable message ID and clears only that wake's pointer. The wake record also carries the reason, so an open transcript can show a failure row even when its store is unavailable. A follow-up that ends without a reply also displays an explanation. Queue transitions, idle-thread waiting, and owner cancellation continue to use the SN-433 lifecycle.
+
 ### Immersive PDF companion shell (SN-197)
 
 **Plain English:** Opening a PDF changes where the existing companion appears, not which companion is running. The same conversation, provider/model settings, draft, and settings dialog move from the notebook rail or mobile sheet above the immersive reader, then return when the reader closes.

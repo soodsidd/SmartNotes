@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 import { getAppStateDir } from "@/server/app-state";
+import { withFileMutation } from "@/server/atomic-file";
 import {
   getJupyterCellRun,
   interruptJupyterCellRun,
@@ -115,6 +116,7 @@ interface CellWakeRecord {
   resumeUserMessageId: string | null;
   resumeAssistantMessageId: string | null;
   error: string | null;
+  failureNoteSaved?: boolean;
 }
 
 /** Client-safe projection (no provider context blobs). */
@@ -290,7 +292,9 @@ function prune(): void {
   const wakes = state().wakes;
   const now = Date.now();
   for (const [id, record] of wakes) {
-    if (!isOpen(record.status) && record.settledAt && now - record.settledAt > FINISHED_WAKE_TTL_MS) wakes.delete(id);
+    // Keep the fallback explanation when the originating transcript was unavailable.
+    if (!isOpen(record.status) && record.failureNoteSaved !== false &&
+        record.settledAt && now - record.settledAt > FINISHED_WAKE_TTL_MS) wakes.delete(id);
   }
   if (wakes.size <= WAKE_STORE_LIMIT) return;
   const finished = [...wakes.values()].filter((record) => !isOpen(record.status)).sort((a, b) => (a.settledAt ?? 0) - (b.settledAt ?? 0));
@@ -542,25 +546,31 @@ async function settleWake(
     const cfg = config();
     const host = cfg.host;
     if (!host) {
-      await update(record, { status: "failed", error: "The companion host is unavailable; cannot resume the thread." });
-      return;
-    }
-    if (!await acquireIdleThread(record, host, cfg)) {
-      if (record.status === "resuming") {
-        await update(record, { status: "failed", error: "The Companion thread stayed busy; cannot resume the cell wake." });
-      }
+      await failWake(record, "The Companion host is unavailable.");
       return;
     }
     try {
-      if (record.status === "resuming") await deliverWake(record, host, message);
+      const acquired = await acquireIdleThread(record, host, cfg);
+      if (record.status !== "resuming") return;
+      if (acquired) {
+        await deliverWake(record, host, message);
+      } else {
+        await failWake(record, "The Companion thread stayed busy.");
+      }
+    } catch (error) {
+      if (record.status === "resuming") await failWake(record, `Could not resume the thread: ${(error as Error).message}`);
     } finally {
-      s.deliveringStores.delete(record.storePath);
+      if (s.deliveringStores.get(record.storePath) === wakeId) s.deliveringStores.delete(record.storePath);
     }
   })().finally(() => {
     s.settling.delete(wakeId);
   });
   s.settling.set(wakeId, work);
   return work;
+}
+
+function mutateWakeTranscript<T>(record: CellWakeRecord, mutate: () => Promise<T>): Promise<T> {
+  return withFileMutation(path.join(getAppStateDir(), "cell-wake-transcript", record.storePath), mutate);
 }
 
 async function deliverWake(record: CellWakeRecord, host: CompanionWakeHost, message: string): Promise<void> {
@@ -580,33 +590,35 @@ async function deliverWake(record: CellWakeRecord, host: CompanionWakeHost, mess
     return;
   }
 
-  let history: Array<{ role: "user" | "assistant"; content: string }>;
-  let resumeTurnId: string | undefined;
+  let transcript: { history: ReturnType<typeof historyFrom>; resumeTurnId?: string };
   try {
-    const sidecar = await readThreadSessions(record.storePath);
-    const scopes = { ...(sidecar.scopes ?? {}) } as Record<string, Record<string, unknown>>;
-    const session = { ...(scopes[record.scopeKey] ?? {}) } as Record<string, unknown>;
-    const messages = Array.isArray(session.messages) ? (session.messages as unknown[]) : [];
-    const existing = messages.findIndex((entry) => (entry as { id?: unknown })?.id === userMessageId);
-    const priorMessages = existing >= 0 ? messages.slice(0, existing) : messages;
-    history = historyFrom(priorMessages);
-    const previous = priorMessages.at(-1) as { role?: unknown; resumeTurnId?: unknown } | undefined;
-    if (previous?.role === "assistant" && typeof previous.resumeTurnId === "string") {
-      resumeTurnId = previous.resumeTurnId;
-    }
-    if (existing < 0) {
-      session.messages = [
-        ...messages,
-        { id: userMessageId, role: "user", content: message },
-        { id: assistantMessageId, role: "assistant", content: "" },
-      ].slice(-COMPANION_MAX_MESSAGES);
-      session.activeTurn = { turnId, assistantMessageId, lastSeq: -1, startedAt: Date.now() };
-      session.updatedAt = new Date().toISOString();
-      scopes[record.scopeKey] = session;
-      await saveThreadSessions(record.storePath, scopes);
-    }
+    transcript = await mutateWakeTranscript(record, async () => {
+      const sidecar = await readThreadSessions(record.storePath);
+      const scopes = { ...(sidecar.scopes ?? {}) } as Record<string, Record<string, unknown>>;
+      const session = { ...(scopes[record.scopeKey] ?? {}) } as Record<string, unknown>;
+      const messages = Array.isArray(session.messages) ? (session.messages as unknown[]) : [];
+      const existing = messages.findIndex((entry) => (entry as { id?: unknown })?.id === userMessageId);
+      const priorMessages = existing >= 0 ? messages.slice(0, existing) : messages;
+      const history = historyFrom(priorMessages);
+      const previous = priorMessages.at(-1) as { role?: unknown; resumeTurnId?: unknown } | undefined;
+      const resumeTurnId = previous?.role === "assistant" && typeof previous.resumeTurnId === "string"
+        ? previous.resumeTurnId
+        : undefined;
+      if (existing < 0) {
+        session.messages = [
+          ...messages,
+          { id: userMessageId, role: "user", content: message },
+          { id: assistantMessageId, role: "assistant", content: "" },
+        ].slice(-COMPANION_MAX_MESSAGES);
+        session.activeTurn = { turnId, assistantMessageId, lastSeq: -1, startedAt: Date.now() };
+        session.updatedAt = new Date().toISOString();
+        scopes[record.scopeKey] = session;
+        await saveThreadSessions(record.storePath, scopes);
+      }
+      return { history, resumeTurnId };
+    });
   } catch (error) {
-    await update(record, { status: "failed", error: `Could not write the wake to the companion thread: ${(error as Error).message}` });
+    await failWake(record, `Could not save the cell result to the thread: ${(error as Error).message}`);
     return;
   }
 
@@ -616,8 +628,7 @@ async function deliverWake(record: CellWakeRecord, host: CompanionWakeHost, mess
       turnId,
       threadKey: record.threadKey,
       message,
-      history,
-      resumeTurnId,
+      ...transcript,
       provider: record.provider,
       model: record.model,
       appContext: stripConnectionBlock(record.appContext),
@@ -627,32 +638,38 @@ async function deliverWake(record: CellWakeRecord, host: CompanionWakeHost, mess
     started = { ok: false, error: (error as Error).message };
   }
   if (!started.ok) {
-    const reason = started.error || "the companion turn could not start";
-    await markResumeFailed(record, assistantMessageId, turnId, reason);
-    await update(record, { status: "failed", error: `Cell finished but the companion could not resume: ${reason}` });
+    await failWake(record, started.error || "The Companion turn could not start.");
     return;
   }
   await update(record, delivered);
 }
 
-/** Undo the durable pointer and leave a visible failure note on the placeholder. */
-async function markResumeFailed(record: CellWakeRecord, assistantMessageId: string, turnId: string, reason: string): Promise<void> {
+/** Leave a durable explanation, and retain it on the wake if the transcript cannot be saved. */
+async function failWake(record: CellWakeRecord, reason: string): Promise<void> {
+  const turnId = record.wakeId.slice("wake-".length);
+  const assistantMessageId = `wake-assistant-${turnId}`;
+  const error = `Companion could not follow up after waiting for cell ${record.index}. ${reason}`;
+  let failureNoteSaved = false;
   try {
-    const sidecar = await readThreadSessions(record.storePath);
-    const scopes = { ...(sidecar.scopes ?? {}) } as Record<string, Record<string, unknown>>;
-    const session = scopes[record.scopeKey];
-    if (!session) return;
-    const messages = Array.isArray(session.messages) ? (session.messages as Array<Record<string, unknown>>) : [];
-    session.messages = messages.map((message) =>
-      message.id === assistantMessageId
-        ? { ...message, content: `Could not resume after the cell finished: ${reason}`, errorMessage: reason }
-        : message
-    );
-    if ((session.activeTurn as { turnId?: string } | undefined)?.turnId === turnId) session.activeTurn = null;
-    await saveThreadSessions(record.storePath, scopes);
+    await mutateWakeTranscript(record, async () => {
+      const sidecar = await readThreadSessions(record.storePath);
+      const scopes = { ...(sidecar.scopes ?? {}) } as Record<string, Record<string, unknown>>;
+      const session = { ...scopes[record.scopeKey] };
+      const messages = Array.isArray(session.messages) ? (session.messages as Array<{ id?: string }>) : [];
+      const note = { id: assistantMessageId, role: "assistant", content: error };
+      session.messages = messages.some((message) => message?.id === assistantMessageId)
+        ? messages.map((message) => message?.id === assistantMessageId ? note : message)
+        : [...messages, note].slice(-COMPANION_MAX_MESSAGES);
+      if ((session.activeTurn as { turnId?: string } | undefined)?.turnId === turnId) session.activeTurn = null;
+      session.updatedAt = new Date().toISOString();
+      scopes[record.scopeKey] = session;
+      await saveThreadSessions(record.storePath, scopes);
+    });
+    failureNoteSaved = true;
   } catch {
-    // Best-effort.
+    // The failed wake still carries the explanation for the transcript to display.
   }
+  await update(record, { status: "failed", error, resumeAssistantMessageId: assistantMessageId, failureNoteSaved });
 }
 
 // ---------------------------------------------------------------------------

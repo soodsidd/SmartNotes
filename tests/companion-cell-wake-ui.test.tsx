@@ -4,12 +4,16 @@
 /**
  * SN-377: transcript "Waiting for cell…" affordance and per-thread wake selection.
  */
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import * as React from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 
 import { AiSidebar, type AiSidebarMessage } from "@/components/ai-sidebar";
 import {
+  cellWakeReplyError,
   companionCellWakeIndicatorTurnId,
+  getCompanionCellWakeResume,
   isCompanionCellWakeWaiting,
   selectThreadCellWakeItems,
   upsertCompanionCellWake,
@@ -123,6 +127,55 @@ describe("SN-377 cell wake selection", () => {
     expect(resolveCompanionSidebarIndicators(done).pages).toEqual({ [PAGE_A]: "ready" });
 
     expect(resolveCompanionSidebarIndicators(clearCompanionThreadTurn(state, wakeTurn)).pages).toEqual({});
+  });
+});
+
+describe("SN-437 automatic cell follow-up recovery", () => {
+  it("reattaches after reconnect even when the socket missed the resumed event", () => {
+    const shell = readFileSync(path.resolve(__dirname, "../src/components/notebook-shell-reliable.tsx"), "utf8");
+    expect(shell).toContain('socket.on("connect", handleCellWakeResync)');
+    expect(shell).toContain("cellWakeSyncRef.current = () => void syncCompanionCellWakes({ reattach: true })");
+    expect(shell).toMatch(/for \(const wake of wakes\)\s*{\s*applyCellWakeUpdate\(wake, options\)/);
+    expect(shell).toContain("await reattachOrReconcileTurn(wake.storePath, wake.scopeKey, pointer, canRecover)");
+
+    const recovered = wake({ status: "resumed", resumeTurnId: "turn-2", resumeUserMessageId: "wake-user-2" });
+    const pointer = { turnId: "turn-2", assistantMessageId: "wake-assistant-2", lastSeq: -1, startedAt: Date.now() };
+    const result = { id: "wake-user-2", role: "user" as const, content: "Cell finished successfully." };
+    const session = {
+      messages: [result, { id: pointer.assistantMessageId, role: "assistant" as const, content: "" }],
+      activeTurn: pointer,
+    };
+    expect(getCompanionCellWakeResume(recovered, { version: 1, scopes: { whole: session } }))
+      .toEqual({ pointer, messages: [result] });
+    expect(getCompanionCellWakeResume(recovered, {
+      version: 1, scopes: { whole: { ...session, activeTurn: { ...pointer, turnId: "newer-turn" } } },
+    })).toBeNull();
+  });
+
+  it("explains an empty provider completion while keeping successful replies intact", () => {
+    expect(cellWakeReplyError("wake-assistant-1", "completed", " ")).toContain("without a reply");
+    expect(cellWakeReplyError("wake-assistant-1", "failed", "")).toContain("failed");
+    expect(cellWakeReplyError("wake-assistant-1", "completed", "Cell output summarized")).toBe("");
+    expect(cellWakeReplyError("ordinary-assistant-1", "completed", "")).toBe("");
+  });
+
+  it("replaces the waiting row with a scoped failure until the saved note is in the transcript", () => {
+    const thread = { storePath: PAGE_A, scopeKey: "whole" };
+    const failed = wake({ status: "failed", error: "The Companion thread stayed busy.", resumeAssistantMessageId: "wake-assistant-1" });
+    const { rerender, props } = renderCompanion({
+      cellWakes: selectThreadCellWakeItems([wake()], thread),
+      onCancelCellWake: jest.fn(),
+    });
+
+    rerender(<AiSidebar {...props} cellWakes={selectThreadCellWakeItems([failed], thread)} />);
+    expect(screen.getByTestId("ai-cell-wake").getAttribute("data-wake-state")).toBe("failed");
+    expect(screen.getByTestId("ai-cell-wake").textContent).toContain(failed.error);
+    expect(screen.queryByTestId("ai-cell-wake-stop")).toBeNull();
+    expect(screen.queryByTestId("ai-cell-wake-interrupt")).toBeNull();
+    expect(selectThreadCellWakeItems([failed], { ...thread, scopeKey: "section" })).toEqual([]);
+    expect(selectThreadCellWakeItems([failed], thread, {
+      messages: [{ id: "wake-assistant-1", content: failed.error! }],
+    })).toEqual([]);
   });
 });
 

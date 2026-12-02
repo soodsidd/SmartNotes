@@ -1,5 +1,7 @@
 // SN-377: client wrapper for Jupyter cell-run wakes (detach → wait → resume).
 
+import { describeTerminalTurnStatus, getCompanionScopeSession, type CompanionSidecar } from "@/lib/ai-sidebar";
+
 export type CompanionCellWakeStatus = "pending" | "resuming" | "resumed" | "cancelled" | "failed";
 
 export interface CompanionCellWake {
@@ -49,6 +51,26 @@ export function isCompanionCellWakeWaiting(wake: CompanionCellWake): boolean {
   return wake.status === "pending" || (wake.status === "resuming" && !wake.resumeTurnId);
 }
 
+export function isCellWakeReply(assistantMessageId: string): boolean {
+  return assistantMessageId.startsWith("wake-assistant-");
+}
+
+export function cellWakeReplyError(assistantMessageId: string, status: string, content: string): string {
+  if (!isCellWakeReply(assistantMessageId)) return "";
+  if (status === "completed") {
+    return content.trim() ? "" : "Companion finished the automatic cell follow-up without a reply.";
+  }
+  return describeTerminalTurnStatus(status).note || "Companion could not recover the automatic cell follow-up.";
+}
+
+/** The latest sidecar owns the turn pointer. An older wake cannot replace a newer turn. */
+export function getCompanionCellWakeResume(wake: CompanionCellWake, sidecar: CompanionSidecar) {
+  const session = getCompanionScopeSession(sidecar, wake.scopeKey);
+  const pointer = session?.activeTurn;
+  if (wake.status !== "resumed" || !pointer || pointer.turnId !== wake.resumeTurnId) return null;
+  return { pointer, messages: session.messages.filter((message) => message.id === wake.resumeUserMessageId) };
+}
+
 /** Merge a socket/list update into the shell's wake list (latest wins by wakeId). */
 export function upsertCompanionCellWake(list: CompanionCellWake[], wake: CompanionCellWake): CompanionCellWake[] {
   const index = list.findIndex((entry) => entry.wakeId === wake.wakeId);
@@ -73,6 +95,7 @@ export interface CompanionCellWakeItem {
   timeoutAt: string;
   /** True once the cell settled and the host is waiting to resume this thread. */
   resuming: boolean;
+  failed?: boolean;
   runStatus?: CompanionCellWake["runStatus"];
   cancelling?: boolean;
   error?: string | null;
@@ -83,20 +106,26 @@ function normalizeStorePath(value: string): string {
 }
 
 /**
- * Waiting wakes for exactly one thread (SN-322 address), oldest first. Wakes on
+ * Waiting wakes and delivery failures for exactly one thread, oldest first. Wakes on
  * other pages/sections/scopes never appear in this thread's transcript.
  */
 export function selectThreadCellWakeItems(
   wakes: CompanionCellWake[],
   thread: { storePath: string; scopeKey: string },
-  state: { cancelling?: readonly string[]; errors?: Readonly<Record<string, string>> } = {}
+  state: {
+    cancelling?: readonly string[];
+    errors?: Readonly<Record<string, string>>;
+    messages?: readonly { id: string; content: string }[];
+  } = {}
 ): CompanionCellWakeItem[] {
   if (!thread.storePath) return [];
   const storePath = normalizeStorePath(thread.storePath);
   return wakes
     .filter(
       (wake) =>
-        isCompanionCellWakeWaiting(wake) &&
+        (isCompanionCellWakeWaiting(wake) ||
+          (wake.status === "failed" &&
+            !state.messages?.some((message) => message.id === wake.resumeAssistantMessageId && message.content.trim()))) &&
         normalizeStorePath(wake.storePath) === storePath &&
         wake.scopeKey === thread.scopeKey
     )
@@ -108,9 +137,12 @@ export function selectThreadCellWakeItems(
       startedAt: wake.runStartedAt,
       timeoutAt: wake.timeoutAt,
       resuming: wake.status === "resuming",
+      failed: wake.status === "failed",
       runStatus: wake.runStatus,
       cancelling: state.cancelling?.includes(wake.wakeId) ?? false,
-      error: state.errors?.[wake.wakeId] ?? null,
+      error: wake.status === "failed"
+        ? wake.error || "Companion could not start the automatic cell follow-up."
+        : state.errors?.[wake.wakeId] ?? null,
     }));
 }
 

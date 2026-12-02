@@ -340,6 +340,61 @@ describe("Jupyter cell-run wake (SN-377)", () => {
     expect(host.started[0].message).toContain("JUPYTER_RUN_INTERRUPTED");
   });
 
+  it("leaves a failure note without superseding the live turn when the thread never goes idle", async () => {
+    __configureCellRunWakesForTesting({ host, pollMs: 10, graceMs: 0, maxIdleWaitMs: 50 });
+    const source = host.addTurn(THREAD_A);
+    const activeTurn = { turnId: source.turnId, assistantMessageId: "source-reply", lastSeq: 0, startedAt: Date.now() };
+    const original = { id: activeTurn.assistantMessageId, role: "assistant", content: "Working on it." };
+    await saveCompanionSessions(PAGE_PATH, { whole: { messages: [original], activeTurn } });
+    await runSlow({ cellId: "slow-1", _companionTurnId: source.turnId });
+    fake.finishers.get("train()")!();
+
+    const wake = await waitFor(async () => (await listCellRunWakes()).find((entry) => entry.status === "failed"));
+    expect(wake.error).toContain("thread stayed busy");
+    expect(host.started).toHaveLength(0);
+    expect(source.status).toBe("running");
+    expect((await readCompanionSessions(PAGE_PATH)).scopes.whole).toMatchObject({
+      activeTurn,
+      messages: [original, { id: wake.resumeAssistantMessageId, role: "assistant", content: wake.error }],
+    });
+  });
+
+  it("replaces an empty placeholder and clears its pointer when the host rejects the follow-up", async () => {
+    const source = host.addTurn(THREAD_A);
+    jest.spyOn(host, "startHostTurn").mockResolvedValue({ ok: false, error: "Provider authentication expired." });
+    await runSlow({ cellId: "slow-1", _companionTurnId: source.turnId });
+    source.status = "completed";
+    fake.finishers.get("train()")!();
+
+    const wake = await waitFor(async () => (await listCellRunWakes()).find((entry) => entry.status === "failed"));
+    expect(wake.error).toContain("Provider authentication expired.");
+    expect((await readCompanionSessions(PAGE_PATH)).scopes.whole).toMatchObject({
+      activeTurn: null,
+      messages: [
+        { role: "user", content: expect.stringContaining("finished successfully") },
+        { id: wake.resumeAssistantMessageId, role: "assistant", content: wake.error },
+      ],
+    });
+  });
+
+  it("retains the failure reason when the transcript store cannot be read", async () => {
+    const source = host.addTurn(THREAD_A);
+    await runSlow({ cellId: "slow-1", _companionTurnId: source.turnId });
+    await fs.writeFile(path.join(vaultRoot, PAGE_PATH.replace(/\.html$/, ".companion.json")), "invalid JSON");
+    source.status = "completed";
+    fake.finishers.get("train()")!();
+
+    const wake = await waitFor(async () => (await listCellRunWakes()).find((entry) => entry.status === "failed"));
+    expect(wake.error).toContain("Could not save the cell result to the thread");
+    expect(host.started).toHaveLength(0);
+    const clock = jest.spyOn(Date, "now").mockReturnValue(Date.now() + 61 * 60_000);
+    try {
+      expect(await listCellRunWakes()).toEqual([wake]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("owner cancel abandons the wait: no resume turn when the cell later finishes", async () => {
     const source = host.addTurn(THREAD_A);
     await runSlow({ cellId: "slow-1", _companionTurnId: source.turnId });
