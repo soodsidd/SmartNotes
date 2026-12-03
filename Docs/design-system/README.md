@@ -1,5 +1,17 @@
 # Smart Notes Design System
 
+## Companion message queue (SN-436)
+
+The waiting list sits directly above the existing Companion composer on desktop
+and mobile. It reuses `--surface`, `--border`, `--muted` at 45%,
+`--foreground`, `--muted-foreground`, `--accent`, `--accent-foreground`,
+`--destructive`, and `--ring`. Rows use the existing 8px spacing, 11px
+metadata, 12px header, and 14px message text. The compact Q uses the existing
+desktop `icon-sm` size and the established 44px mobile touch target. Stop and Q
+are adjacent; the disabled Q retains its accessible name while Queue full is
+shown as separate text. The first row uses the established muted attachment
+surface for Up next. No new color, spacing, or typography values were added.
+
 ## Music paper (SN-415)
 
 The ink-only music page uses the existing `--background`, `--surface`,

@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import type { CompanionCellWakeItem } from "@/lib/api/companion-cell-wakes";
+import { COMPANION_QUEUE_LIMIT, type CompanionQueuedMessage } from "@/lib/companion-message-queue";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -9,7 +10,7 @@ import rehypeKatexImport from "rehype-katex";
 // rehype-katex bundles an older vfile; cast away the type mismatch (works at runtime)
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const rehypeKatex = rehypeKatexImport as any;
-import { AlertCircle, AlignJustify, ArrowDown, Check, ChevronDown, Code2, Copy, FileText, Monitor, MoreHorizontal, Paperclip, Send, Settings, Sparkles, Square, X, Zap } from "lucide-react";
+import { AlertCircle, AlignJustify, ArrowDown, Check, ChevronDown, Code2, Copy, FileText, ListOrdered, Monitor, MoreHorizontal, Paperclip, Send, Settings, Sparkles, Square, X, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { DictationButton, DictationStatus } from "@/components/dictation-button";
 import { useDictation, useDictationPushToTalk } from "@/hooks/use-dictation";
@@ -824,6 +825,12 @@ interface AiConversationProps {
   disabled?: boolean;
   conversationStatus?: string;
   isTurnActive?: boolean;
+  queuedMessages?: readonly CompanionQueuedMessage[];
+  queuePaused?: boolean;
+  queueError?: string | null;
+  queueDispatching?: boolean;
+  onRemoveQueuedMessage?: (id: string) => void;
+  onResumeQueue?: () => void;
   mobile?: boolean;
   providers?: AiProvider[];
   activeProviderId?: string;
@@ -1697,6 +1704,12 @@ function AiConversation({
   disabled,
   conversationStatus,
   isTurnActive,
+  queuedMessages = [],
+  queuePaused = false,
+  queueError = null,
+  queueDispatching = false,
+  onRemoveQueuedMessage,
+  onResumeQueue,
   mobile,
   providers,
   activeProviderId,
@@ -1734,6 +1747,8 @@ function AiConversation({
   const followingRef = React.useRef(true);
   const transcriptSnapshotRef = React.useRef<TranscriptSnapshot | null>(null);
   const [detachedFromLatest, setDetachedFromLatest] = React.useState(false);
+  const queueFull = queuedMessages.length >= COMPANION_QUEUE_LIMIT;
+  const willQueue = Boolean(isTurnActive || queuePaused || queuedMessages.length);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const floatingLayerZ = elevateFloatingLayers
     ? "z-[var(--z-companion-overlay)]"
@@ -1935,9 +1950,7 @@ function AiConversation({
   }, [revokeAttachmentUrl]);
 
   const submitComposer = React.useCallback(() => {
-    // SN-287: a follow-up drafted during a running turn stays local; it never
-    // launches a second turn.
-    if (isAttaching || isTurnActive || disabled) {
+    if (isAttaching || disabled || (willQueue && queueFull)) {
       return;
     }
 
@@ -1956,7 +1969,7 @@ function AiConversation({
     setAttachments([]);
     updateComposerDraft("");
     onSubmit(prompt, currentAttachments);
-  }, [disabled, isAttaching, isTurnActive, onAttach, onSubmit, updateComposerDraft]);
+  }, [disabled, isAttaching, onAttach, onSubmit, queueFull, updateComposerDraft, willQueue]);
 
   const handleComposerKeyDown = React.useCallback(
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -2382,6 +2395,29 @@ function AiConversation({
             event.target.value = "";
           }}
         />
+        {queuedMessages.length > 0 ? (
+          <section className="mb-2 overflow-hidden rounded border border-border bg-surface" aria-label="Queued messages" data-testid="ai-message-queue">
+            <header className="flex min-h-8 items-center gap-2 px-2 text-xs">
+              <ListOrdered className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <strong className="font-semibold">Queued</strong>
+              <span className="min-w-0 flex-1 text-muted-foreground">{queuedMessages.length} / {COMPANION_QUEUE_LIMIT}</span>
+              {queuePaused ? <Button type="button" variant="secondary" size="xs" className={cn(mobile && "min-h-11")} onClick={onResumeQueue}>Resume queue</Button>
+                : <span className="text-muted-foreground">{queueFull ? "Queue full" : "Sends after this turn"}</span>}
+            </header>
+            {queueError ? <p role="alert" className="border-t border-border px-2 py-1 text-xs text-destructive">{queueError}</p> : null}
+            <ol>
+              {queuedMessages.map((item, index) => (
+                <li key={item.id} className={cn("flex min-w-0 items-center gap-1 border-t border-border py-1 pl-2 pr-1", index === 0 && "bg-muted/45")}>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm text-foreground" title={item.text}>{item.text}</p>
+                    <p className="truncate text-[11px] text-muted-foreground">{[index === 0 ? "Up next" : "", item.source, item.mode].filter(Boolean).join(" · ")}</p>
+                  </div>
+                  <Button type="button" variant="ghost" size={mobile ? "icon" : "icon-sm"} className={cn("shrink-0", mobile && "size-11")} aria-label={`Remove queued message ${index + 1}: ${item.text}`} disabled={index === 0 && queueDispatching} onClick={() => onRemoveQueuedMessage?.(item.id)}><X className="size-3.5" /></Button>
+                </li>
+              ))}
+            </ol>
+          </section>
+        ) : null}
         <div
           className={cn(
             "border bg-[color:var(--surface)]",
@@ -2499,7 +2535,7 @@ function AiConversation({
               ))}
             </div>
           ) : null}
-          <div className={cn(mobile ? "companion-mobile-composer-grid grid grid-cols-[2.75rem_2.75rem_minmax(0,1fr)_2.75rem] items-center gap-x-1 gap-y-0.5" : "mt-2 flex items-end gap-2")}>
+          <div className={cn(mobile ? "companion-mobile-composer-grid grid grid-cols-[2.75rem_2.75rem_minmax(0,1fr)_2.75rem_2.75rem] items-center gap-x-1 gap-y-0.5" : "mt-2 flex flex-wrap items-end gap-2")}>
             <Button
               type="button"
               variant="ghost"
@@ -2554,7 +2590,7 @@ function AiConversation({
             {quickPrompts.some(item => item.enabled && item.label.trim() && item.prompt.trim()) ? (
               <DropdownMenu>
                 <DropdownMenuTrigger
-                  disabled={composerLocked || isTurnActive || Boolean(composerDraft.trim())}
+                  disabled={composerLocked || (willQueue && queueFull) || Boolean(composerDraft.trim())}
                   aria-label="Quick prompts"
                   title={composerDraft.trim() ? "Clear the composer to use a quick prompt" : undefined}
                   className={cn("flex min-w-0 max-w-[132px] items-center gap-1 rounded border border-border bg-secondary px-2 text-foreground hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:opacity-60", mobile ? "col-start-2 row-start-2 size-11 shrink-0 justify-center border-transparent bg-transparent px-0 text-muted-foreground" : "min-h-6 shrink-0")}
@@ -2580,33 +2616,36 @@ function AiConversation({
               className={mobile ? "col-start-3 row-start-2 justify-self-end" : undefined}
               testId="ai-dictation-btn"
             />
+            {queueFull && willQueue ? <span className={cn("self-center text-[11px] text-muted-foreground", mobile && "col-start-3 row-start-3 justify-self-end")}>Queue full</span> : null}
+            <div className={cn("flex shrink-0 items-center gap-1", mobile && "col-start-4 col-span-2 row-start-2 justify-end")}>
             {isTurnActive ? (
               <Button
                 type="button"
                 variant="secondary"
                 size={mobile ? "icon" : "icon-sm"}
                 onClick={() => onCancel?.()}
-                className={cn("rounded-md", mobile && "col-start-4 row-start-2 size-11 shrink-0")}
+                className={cn("rounded-md", mobile && "size-11 shrink-0")}
                 aria-label="Stop AI response"
                 data-testid="ai-stop-btn"
               >
                 <Square className="size-3.5 fill-current" />
               </Button>
-            ) : (
-              <Button
+            ) : null}
+            <Button
                 type="button"
                 size={mobile ? "icon" : "icon-sm"}
                 onClick={submitComposer}
-                disabled={disabled || isAttaching || (!composerDraft.trim() && attachments.length === 0)}
+                disabled={disabled || isAttaching || (willQueue && queueFull) || (!composerDraft.trim() && attachments.length === 0)}
                 className={cn(
                   "rounded bg-[color:var(--accent)] text-[color:var(--accent-foreground)] hover:bg-[color:var(--accent)]/90",
-                  mobile && "col-start-4 row-start-2 size-11 shrink-0"
+                  mobile && "size-11 shrink-0"
                 )}
                 data-testid="ai-send-btn"
+                aria-label={willQueue ? "Queue message" : "Send message"}
               >
-                <Send className="size-3.5" />
-              </Button>
-            )}
+                {willQueue ? "Q" : <Send className="size-3.5" />}
+            </Button>
+            </div>
           </div>
           <DictationStatus controller={dictation} className="mt-1.5" testId="ai-dictation-status" />
           {attachmentError ? (

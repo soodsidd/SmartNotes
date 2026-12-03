@@ -24,6 +24,21 @@ const renderPopover = (onAsk = jest.fn<void, [InlineAiRelayRequest, InlineAiRela
   return { onAsk, onOpenCompanion };
 };
 
+it("queues at the inline Ask position and preserves a full-queue question", () => {
+  const onAsk = jest.fn<void, [InlineAiRelayRequest, InlineAiRelayObserver]>();
+  const view = render(<InlineAiPopover pagePath="Notes/page.html" onAsk={onAsk} onOpenCompanion={jest.fn()} queueBusy />);
+  act(() => invokeInlineAi({ context: { ...context, surface: "pdf", target: "PDF page" }, x: 10, y: 10 }));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "What does this mean?" } });
+  expect(screen.getByRole("button", { name: "Queue question" })).toHaveTextContent("Q");
+  fireEvent.click(screen.getByRole("button", { name: "Queue question" }));
+  expect(onAsk).toHaveBeenCalledTimes(1);
+  act(() => onAsk.mock.calls[0][1].onQueued?.());
+  expect(screen.getByRole("status")).toHaveTextContent("Waiting in the Companion queue");
+  view.rerender(<InlineAiPopover pagePath="Notes/page.html" onAsk={onAsk} onOpenCompanion={jest.fn()} queueBusy queueFull />);
+  expect(screen.getByText("Queue full. Your question is still here.")).toBeVisible();
+  expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("What does this mean?");
+});
+
 it("defaults to Fast, relays the selection with surrounding page text, and mirrors the shared stream", () => {
   const { onAsk, onOpenCompanion } = renderPopover();
   act(() => invokeInlineAi({ context, x: 10, y: 10 }));
