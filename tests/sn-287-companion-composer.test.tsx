@@ -360,7 +360,7 @@ describe("SN-287 shell retry identity (source contract)", () => {
   it("treats a 409 turn_id reuse as proof of acceptance and reattaches instead of re-sending", () => {
     const branch = SHELL_SRC.indexOf("isDuplicateTurnIdRejection(response.status, payload.error)");
     expect(branch).toBeGreaterThan(-1);
-    const block = SHELL_SRC.slice(branch, branch + 900);
+    const block = SHELL_SRC.slice(branch, branch + 2200);
     expect(block).toContain("await reattachOrReconcileTurn(submitPath, submitScopeKey, pointer);");
     expect(block).toContain("return true;");
   });

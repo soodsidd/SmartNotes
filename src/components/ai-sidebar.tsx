@@ -2535,7 +2535,7 @@ function AiConversation({
               ))}
             </div>
           ) : null}
-          <div className={cn(mobile ? "companion-mobile-composer-grid grid grid-cols-[2.75rem_2.75rem_minmax(0,1fr)_2.75rem_2.75rem] items-center gap-x-1 gap-y-0.5" : "mt-2 flex items-end gap-2")}>
+          <div className={cn(mobile ? "companion-mobile-composer-grid grid grid-cols-[2.75rem_2.75rem_minmax(0,1fr)_2.75rem_2.75rem] items-center gap-x-1 gap-y-0.5" : "mt-2 flex flex-wrap items-end gap-2")}>
             <Button
               type="button"
               variant="ghost"
@@ -2616,20 +2616,21 @@ function AiConversation({
               className={mobile ? "col-start-3 row-start-2 justify-self-end" : undefined}
               testId="ai-dictation-btn"
             />
+            {queueFull && willQueue ? <span className={cn("self-center text-[11px] text-muted-foreground", mobile && "col-start-3 row-start-3 justify-self-end")}>Queue full</span> : null}
+            <div className={cn("flex shrink-0 items-center gap-1", mobile && "col-start-4 col-span-2 row-start-2 justify-end")}>
             {isTurnActive ? (
               <Button
                 type="button"
                 variant="secondary"
                 size={mobile ? "icon" : "icon-sm"}
                 onClick={() => onCancel?.()}
-                className={cn("rounded-md", mobile && "col-start-4 row-start-2 size-11 shrink-0")}
+                className={cn("rounded-md", mobile && "size-11 shrink-0")}
                 aria-label="Stop AI response"
                 data-testid="ai-stop-btn"
               >
                 <Square className="size-3.5 fill-current" />
               </Button>
             ) : null}
-            {queueFull && willQueue ? <span className={cn("self-center text-[11px] text-muted-foreground", mobile && "col-start-3 row-start-3 justify-self-end")}>Queue full</span> : null}
             <Button
                 type="button"
                 size={mobile ? "icon" : "icon-sm"}
@@ -2637,13 +2638,14 @@ function AiConversation({
                 disabled={disabled || isAttaching || (willQueue && queueFull) || (!composerDraft.trim() && attachments.length === 0)}
                 className={cn(
                   "rounded bg-[color:var(--accent)] text-[color:var(--accent-foreground)] hover:bg-[color:var(--accent)]/90",
-                  mobile && "col-start-5 row-start-2 size-11 shrink-0"
+                  mobile && "size-11 shrink-0"
                 )}
                 data-testid="ai-send-btn"
                 aria-label={willQueue ? "Queue message" : "Send message"}
               >
                 {willQueue ? "Q" : <Send className="size-3.5" />}
             </Button>
+            </div>
           </div>
           <DictationStatus controller={dictation} className="mt-1.5" testId="ai-dictation-status" />
           {attachmentError ? (

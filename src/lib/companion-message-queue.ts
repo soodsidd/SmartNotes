@@ -90,7 +90,7 @@ export class CompanionMessageQueues<T extends CompanionQueuedMessage> {
     state.dispatching = true;
     const item = state.waiting[0];
     try {
-      if (!await send(item)) throw new Error("Could not send the next queued message.");
+      if (!await send(item)) throw new Error(state.error ?? "Could not send the next queued message.");
       state.waiting.shift();
       state.error = null;
       return true;
