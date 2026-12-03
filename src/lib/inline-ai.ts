@@ -98,6 +98,7 @@ export interface InlineAiRelayRequest {
   edit?: boolean;
 }
 export interface InlineAiRelayObserver {
+  onQueued?: () => void;
   onText: (text: string) => void;
   onDone: (text: string) => void;
   onError: (message: string) => void;

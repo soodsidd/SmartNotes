@@ -7,10 +7,12 @@ import { Crop, FileImage, Highlighter, MessageSquarePlus, NotebookPen, Sparkles,
 import { EXPLAIN_STYLE_INSTRUCTION, parseInlineAiContext, type InlineAiEditResult, type InlineAiInvocation, type InlineAiRelayObserver, type InlineAiRelayRequest, type InlineAiSpeed } from "@/lib/inline-ai";
 import { invokePdfRecord } from "@/components/pdf-record-panel";
 
-export function InlineAiPopover({ pagePath, onAsk, onOpenCompanion }: {
+export function InlineAiPopover({ pagePath, onAsk, onOpenCompanion, queueFull = false, queueBusy = false }: {
   pagePath: string;
   onAsk: (request: InlineAiRelayRequest, observer: InlineAiRelayObserver) => void;
   onOpenCompanion: () => void;
+  queueFull?: boolean;
+  queueBusy?: boolean;
 }) {
   const [invocation, setInvocation] = React.useState<InlineAiInvocation | null>(null);
   const [question, setQuestion] = React.useState("");
@@ -21,6 +23,7 @@ export function InlineAiPopover({ pagePath, onAsk, onOpenCompanion }: {
   const [speed, setSpeed] = React.useState<InlineAiSpeed>("fast");
   const [edit, setEdit] = React.useState(false);
   const [inserted, setInserted] = React.useState(false);
+  const [queued, setQueued] = React.useState(false);
   const abort = React.useRef<AbortController | null>(null);
   const panel = React.useRef<HTMLDivElement>(null);
   const invocationRef = React.useRef<InlineAiInvocation | null>(null);
@@ -43,7 +46,7 @@ export function InlineAiPopover({ pagePath, onAsk, onOpenCompanion }: {
       detach();
       invocationRef.current = detail;
       previousFocus.current = document.activeElement as HTMLElement;
-      setQuestion(""); setAnswer(""); setAnsweredQuestion(""); setError(""); setWorking(false); setSpeed("fast"); setEdit(false); setInserted(false); setInvocation(detail);
+    setQuestion(""); setAnswer(""); setAnsweredQuestion(""); setError(""); setWorking(false); setQueued(false); setSpeed("fast"); setEdit(false); setInserted(false); setInvocation(detail);
     };
     window.addEventListener("smart-notes-ask-companion", open);
     return () => { window.removeEventListener("smart-notes-ask-companion", open); detach(); };
@@ -79,18 +82,19 @@ export function InlineAiPopover({ pagePath, onAsk, onOpenCompanion }: {
   }, [invocation]);
 
   function ask(prompt = question) {
-    if (!invocation || !prompt.trim() || working) return;
+    if (!invocation || !prompt.trim() || working || (queueBusy && queueFull)) return;
     const controller = new AbortController(); abort.current = controller;
-    setWorking(true); setAnswer(""); setError(""); setInserted(false);
+    setWorking(true); setQueued(false); setAnswer(""); setError(""); setInserted(false);
     const askedQuestion = prompt;
     const applyEdit = edit ? invocation.applyEdit : undefined;
     const editTurn = Boolean(applyEdit);
     const attached = () => !controller.signal.aborted;
     try {
       onAsk({ question: askedQuestion, context: invocation.context, speed, edit: editTurn }, {
+        onQueued: () => { if (attached()) setQueued(true); },
         onText: (text) => { if (attached()) setAnswer(text); },
         onDone: (text) => {
-          if (attached()) { setAnswer(text); setAnsweredQuestion(askedQuestion); setWorking(false); }
+          if (attached()) { setAnswer(text); setAnsweredQuestion(askedQuestion); setWorking(false); setQueued(false); }
           if (!applyEdit) return;
           void Promise.resolve(applyEdit(text)).catch((): InlineAiEditResult => false).then((result) => {
             const reason = editFailureReason(result);
@@ -104,7 +108,7 @@ export function InlineAiPopover({ pagePath, onAsk, onOpenCompanion }: {
           });
         },
         onError: (message) => {
-          if (attached()) { setError(message); setWorking(false); }
+          if (attached()) { setError(message); setWorking(false); setQueued(false); }
           else if (editTurn) toast.error(`Companion edit was not inserted: ${message}`);
         },
       });
@@ -137,7 +141,7 @@ export function InlineAiPopover({ pagePath, onAsk, onOpenCompanion }: {
         <span className="inline-ai-target">{invocation.context.target}</span>
         <p className="inline-ai-helper">Uses full page text and table context. Images, ink, and linked files are not read.</p>
         <blockquote>{invocation.context.text || "This target has no text yet."}</blockquote>
-        <div className="inline-ai-chips">{["Explain", "Summarize"].map(label => <button key={label} disabled={working} onClick={() => { const prompt = label === "Explain" ? `${EXPLAIN_STYLE_INSTRUCTION} Apply this to the text below.` : `${label} this text.`; setQuestion(prompt); ask(prompt); }}>{label}</button>)}{invocation.pdfRecord && <button onClick={() => invokePdfRecord({ ...invocation.pdfRecord!, quick: true })}>Record</button>}</div>
+        <div className="inline-ai-chips">{["Explain", "Summarize"].map(label => <button key={label} disabled={working || (queueBusy && queueFull)} onClick={() => { const prompt = label === "Explain" ? `${EXPLAIN_STYLE_INSTRUCTION} Apply this to the text below.` : `${label} this text.`; setQuestion(prompt); ask(prompt); }}>{label}</button>)}{invocation.pdfRecord && <button onClick={() => invokePdfRecord({ ...invocation.pdfRecord!, quick: true })}>Record</button>}</div>
         <div className="inline-ai-chips" role="group" aria-label="Companion turn mode">
           {(["fast", "slow"] as const).map(value => <button key={value} type="button" aria-pressed={speed === value} disabled={working} onClick={() => setSpeed(value)}>{value === "fast" ? "Fast" : "Slow"}</button>)}
           {invocation.applyEdit && <button type="button" aria-pressed={edit} disabled={working} onClick={() => setEdit(value => !value)}>Edit</button>}
@@ -146,9 +150,9 @@ export function InlineAiPopover({ pagePath, onAsk, onOpenCompanion }: {
         <form onSubmit={e => { e.preventDefault(); ask(); }}>
           <label htmlFor="inline-ai-question">Ask about this text</label>
           <textarea id="inline-ai-question" placeholder="What does this mean?" rows={3} maxLength={4000} value={question} disabled={working} onChange={e => setQuestion(e.target.value)} />
-          <footer><span>Selection and surrounding page context are sent.</span><button className="inline-ai-ask" disabled={!question.trim() || working}>{working ? "Asking…" : error ? "Retry" : "Ask"}</button></footer>
+          <footer><span>{queueBusy && queueFull ? "Queue full. Your question is still here." : queued ? "Queued for this thread." : "Selection and surrounding page context are sent."}</span><button className="inline-ai-ask" aria-label={queueBusy ? "Queue question" : undefined} disabled={!question.trim() || working || (queueBusy && queueFull)}>{queued ? "Queued" : working ? "Asking…" : queueBusy ? "Q" : error ? "Retry" : "Ask"}</button></footer>
         </form>
-        {working && !answer && <p role="status">Thinking…</p>}
+        {working && !answer && <p role="status">{queued ? "Waiting in the Companion queue…" : "Thinking…"}</p>}
         {answer && <div className="inline-ai-answer" aria-live="polite" aria-busy={working}>{answer}</div>}
         {invocation.pdfRecord && answer && !working && answeredQuestion === question && <button className="inline-ai-continue" onClick={() => invokePdfRecord({ ...invocation.pdfRecord!, question: answeredQuestion, answer, quick: true })}>Record answer</button>}
         {inserted && <p role="status">Inserted into the page.</p>}
