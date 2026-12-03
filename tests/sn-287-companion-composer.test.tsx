@@ -214,14 +214,15 @@ describe("SN-287 mobile newline vs Send", () => {
   });
 });
 
-describe("SN-287 follow-up drafting during a running turn", () => {
-  it("keeps the composer editable and never starts another turn", async () => {
+describe("SN-436 follow-up queue in the composer", () => {
+  it("keeps the composer editable and queues the captured draft and attachment beside Stop", async () => {
     const onSubmit = jest.fn();
     const view = renderCompanion({ onSubmit, isTurnActive: true });
 
     expect(input().disabled).toBe(false);
     expect((screen.getByRole("button", { name: "Attach file" }) as HTMLButtonElement).disabled).toBe(false);
-    expect(screen.queryByTestId("ai-send-btn")).toBeNull();
+    expect(screen.getByTestId("ai-send-btn").textContent).toBe("Q");
+    expect(screen.getByTestId("ai-send-btn").getAttribute("aria-label")).toBe("Queue message");
     expect(screen.getByTestId("ai-stop-btn")).toBeTruthy();
 
     fireEvent.change(input(), { target: { value: "Follow-up: what about chapter 3?" } });
@@ -235,15 +236,38 @@ describe("SN-287 follow-up drafting during a running turn", () => {
     await waitFor(() => expect(screen.getByText("follow-up.md")).toBeTruthy());
     expect(onSubmit).not.toHaveBeenCalled();
 
-    // Turn finishes: the draft and attachment are still there and now send.
-    view.rerenderWith({ isTurnActive: false });
-    expect(input().value).toBe("Follow-up: what about chapter 3?");
+    // Q transfers the captured request to the shared thread queue.
     fireEvent.click(screen.getByTestId("ai-send-btn"));
     expect(onSubmit).toHaveBeenCalledTimes(1);
     expect(onSubmit).toHaveBeenCalledWith(
       "Follow-up: what about chapter 3?",
       [expect.objectContaining({ name: "follow-up.md", kind: "markdown" })]
     );
+    expect(input().value).toBe("");
+    view.rerenderWith({ isTurnActive: false });
+  });
+
+  it.each([false, true])("shows the queue and keeps a full-queue draft (mobile=%s)", (mobile) => {
+    const onSubmit = jest.fn();
+    const onRemoveQueuedMessage = jest.fn();
+    renderCompanion({ mobile, isTurnActive: true, onSubmit, onRemoveQueuedMessage,
+      queuedMessages: [
+        { id: "one", threadKey: "thread", text: "First", source: "PDF · page 4", mode: "Fast" },
+        { id: "two", threadKey: "thread", text: "Second", source: "Jupyter · cell 6", mode: "Slow" },
+        { id: "three", threadKey: "thread", text: "Third", source: "Editor · selection", mode: "Slow · Edit" },
+      ],
+    });
+    expect(screen.getByTestId("ai-message-queue").textContent).toContain("3 / 3");
+    expect(screen.getByTestId("ai-message-queue").textContent).toContain("Up next · PDF · page 4 · Fast");
+    fireEvent.change(input(), { target: { value: "Keep this unsent" } });
+    const queueButton = screen.getByTestId("ai-send-btn") as HTMLButtonElement;
+    expect(queueButton.disabled).toBe(true);
+    expect(screen.getByTestId("ai-message-queue").textContent).toContain("Queue full");
+    fireEvent.click(queueButton);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(input().value).toBe("Keep this unsent");
+    fireEvent.click(screen.getByRole("button", { name: "Remove queued message 2: Second" }));
+    expect(onRemoveQueuedMessage).toHaveBeenCalledWith("two");
   });
 
   it("keeps the follow-up draft on mobile while a turn runs", () => {
@@ -338,7 +362,7 @@ describe("SN-287 shell retry identity (source contract)", () => {
     expect(branch).toBeGreaterThan(-1);
     const block = SHELL_SRC.slice(branch, branch + 900);
     expect(block).toContain("await reattachOrReconcileTurn(submitPath, submitScopeKey, pointer);");
-    expect(block).toContain("return;");
+    expect(block).toContain("return true;");
   });
 
   it("retains the failed composer draft with its turn identity and never retries during a live turn", () => {

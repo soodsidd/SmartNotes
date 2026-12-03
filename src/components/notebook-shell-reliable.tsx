@@ -1,6 +1,7 @@
 "use client";
 import { InlineAiPopover } from "@/components/inline-ai-popover";
-import { inlineAiRelayPrompt, inlineAiTurnProvider, type InlineAiRelayObserver, type InlineAiRelayRequest } from "@/lib/inline-ai";
+import { inlineAiRelayPrompt, inlineAiTurnProvider, inlineAiVisiblePrompt, type InlineAiRelayObserver, type InlineAiRelayRequest } from "@/lib/inline-ai";
+import { CompanionMessageQueues, type CompanionQueuedMessage } from "@/lib/companion-message-queue";
 import { applyInlineAiRelayEvent, createInlineAiRelayMirror, type InlineAiRelayMirror } from "@/lib/inline-ai-relay";
 import { PdfRecordPanel } from "@/components/pdf-record-panel";
 
@@ -545,6 +546,18 @@ type AiSubmitOptions = {
   providerOverride?: { providerId: string; model: string };
   assistantLabel?: string;
   relayObserver?: InlineAiRelayObserver;
+  queueSource?: string;
+  queueText?: string;
+  queueMode?: string;
+  fromQueue?: boolean;
+  queuedThread?: { path: string; scopeKey: string; computerAccess: boolean };
+  queueItemId?: string;
+};
+
+type QueuedAiRequest = CompanionQueuedMessage & {
+  attachments: AiComposerAttachment[];
+  retryOf?: AiFailedSendRecord;
+  run: () => Promise<boolean>;
 };
 
 function revokeComposerAttachmentUrls(attachments: AiComposerAttachment[]) {
@@ -1388,6 +1401,12 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
   const restoredVolatileCompanionRef = React.useRef<string | null>(null);
   const aiStoredSettingsRef = React.useRef<ChatSettingsResponse>({});
   const [aiTurnActive, setAiTurnActive] = React.useState(false);
+  const companionQueuesRef = React.useRef(new CompanionMessageQueues<QueuedAiRequest>());
+  const queueTurnMetaRef = React.useRef(new Map<string, { path: string; scopeKey: string; assistantMessageId: string }>());
+  const [companionQueueVersion, setCompanionQueueVersion] = React.useState(0);
+  const refreshCompanionQueueRef = React.useRef(() => setCompanionQueueVersion(value => value + 1));
+  const pumpCompanionQueueRef = React.useRef<(threadKey: string) => void>(() => undefined);
+  const queueTerminalRef = React.useRef<(turnId: string, successful: boolean) => void>(() => undefined);
   // SN-211: closed-panel companion affordance. `companionAnswerReady` lights the
   // companion icon when a turn reaches terminal SUCCESS while the panel is closed
   // (viewed = acknowledged, cleared on open). `companionTurnPending` drives the
@@ -2255,6 +2274,8 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
 
       if (historyOk && resolveLiveTurnReattachAction(pointer, activeTurns) === "reattach") {
         activeTurnIdRef.current = pointer.turnId;
+        companionQueuesRef.current.start(`${path}::${scopeKey}`, pointer.turnId);
+        refreshCompanionQueueRef.current();
         activeAssistantMessageIdRef.current = pointer.assistantMessageId;
         // The displayed assistant message is rebuilt from the replayed event
         // stream, so resume from the beginning to avoid gaps or duplication.
@@ -2724,6 +2745,9 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       if (turnId) {
         socket.emit("chat_resume", { turn_id: turnId, last_seq: activeTurnLastSeqRef.current });
       }
+      for (const queuedTurnId of companionQueuesRef.current.activeTurnIds()) {
+        if (queuedTurnId !== turnId) socket.emit("chat_resume", { turn_id: queuedTurnId, last_seq: -1 });
+      }
     };
     const handleSocketDisconnect = () => {
       setSyncConnectionState("disconnected");
@@ -2790,6 +2814,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
             : typeof event.payload?.status === "string"
               ? event.payload.status
               : "completed";
+        queueTerminalRef.current(terminalTurnId, terminalStatus === "completed");
         setCompanionThreadIndicators((current) =>
           resolveCompanionThreadTerminal(current, {
             turnId: terminalTurnId,
@@ -6724,12 +6749,12 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     composerPrompt: string,
     attachments: AiComposerAttachment[] = [],
     options: AiSubmitOptions = {}
-  ) => {
+  ): Promise<boolean> => {
     // SN-429: Send time for the chat trace, captured before any await.
     const sendStartedAt = Date.now();
     const origin = options.origin ?? "app";
     const retryOf = options.retryOf ?? null;
-    if (origin === "composer" && !retryOf) {
+    if (origin === "composer" && !retryOf && !options.fromQueue) {
       // SN-287: the composer handed its draft + attachments to this send; the
       // stored snapshot no longer owns them (and must not revoke their URLs).
       aiComposerSnapshotRef.current = { draft: "", attachments: [] };
@@ -6751,17 +6776,35 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     const hasUploadedAttachment = imageAttachments.length > 0 || pdfAttachments.length > 0;
 
     if (!prompt.trim() && !hasUploadedAttachment) {
-      return;
+      return false;
     }
 
-    const submitScopeKey = companionScopeKeyRef.current;
-    const submitPath = companionStorePathRef.current || draft?.path || "";
+    const submitScopeKey = options.queuedThread?.scopeKey ?? companionScopeKeyRef.current;
+    const submitPath = options.queuedThread?.path ?? (companionStorePathRef.current || draft?.path || "");
     const submitThreadKey = `${submitPath}::${submitScopeKey}`;
+    const queueState = companionQueuesRef.current.get(submitThreadKey);
     const busyOnSubmitThread = isCompanionTurnBusyOnThread(
       activeTurnIdRef.current,
       activeTurnContextRef.current,
       { storePath: submitPath, scopeKey: submitScopeKey }
-    );
+    ) || Boolean(queueState.activeTurnId || queueState.dispatching && !options.fromQueue);
+    if (!options.fromQueue && !retryOf && (busyOnSubmitThread || queueState.paused || queueState.waiting.length > 0)) {
+      const queuedThread = { path: submitPath, scopeKey: submitScopeKey,
+        computerAccess: computerAccessThreadsRef.current.has(submitThreadKey) };
+      const request: QueuedAiRequest = {
+        id: safeRandomUUID(), threadKey: submitThreadKey,
+        text: options.queueText ?? (origin === "inline" ? inlineAiVisiblePrompt(composerPrompt) : composerPrompt),
+        source: options.queueSource ?? (origin === "composer" ? "Sidebar" : origin === "app" ? "App" : "Selection"),
+        mode: options.queueMode ?? (origin === "inline" ? "Slow" : ""), attachments,
+        run: () => handleAiSubmit(composerPrompt, attachments, { ...options, fromQueue: true, queuedThread,
+          queueItemId: request.id, retryOf: request.retryOf }),
+      };
+      if (!companionQueuesRef.current.enqueue(request)) return false;
+      refreshCompanionQueueRef.current();
+      options.relayObserver?.onQueued?.();
+      if (!busyOnSubmitThread) queueMicrotask(() => pumpCompanionQueueRef.current(submitThreadKey));
+      return true;
+    }
     // SN-287: a retry may only reuse its turn identity on the thread it failed on.
     const retryIdentity = retryOf && retryOf.threadKey === submitThreadKey && retryOf.turnId
       ? retryOf
@@ -6799,13 +6842,20 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
           : "Smart Notes AI is not available for this page.",
         retryIdentity ?? { turnId: null, userMessageId: null, assistantMessageId: null }
       );
-      return;
+      return false;
     }
 
-    const submitMessages =
-      aiMessagesBindingKeyRef.current === submitThreadKey
-        ? aiMessagesRef.current
-        : [];
+    const submitVisible = companionStorePathRef.current === submitPath && companionScopeKeyRef.current === submitScopeKey;
+    let submitMessages = aiMessagesBindingKeyRef.current === submitThreadKey ? aiMessagesRef.current : null;
+    if (!submitMessages) {
+      try {
+        const sidecar = await fetchCompanionSessions(submitPath);
+        submitMessages = fromStoredCompanionMessages(getCompanionScopeSession(sidecar, submitScopeKey)?.messages ?? []);
+      } catch {
+        options.relayObserver?.onError("The Companion thread could not be loaded. The queued question is still waiting.");
+        return false;
+      }
+    }
 
     const resumeTurnId = workspaceCapability
       ? submitMessages.filter((message) => message.id !== retryIdentity?.userMessageId && message.id !== retryIdentity?.assistantMessageId).at(-1)?.resumeTurnId
@@ -6892,6 +6942,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     const submitGeneration = aiSubmitGenerationRef.current + 1;
     aiSubmitGenerationRef.current = submitGeneration;
     const turnId = retryIdentity?.turnId ?? safeRandomUUID();
+    queueTurnMetaRef.current.set(turnId, { path: submitPath, scopeKey: submitScopeKey, assistantMessageId });
     if (options.relayObserver) inlineRelayRef.current = createInlineAiRelayMirror(turnId, options.relayObserver);
     const pointer: CompanionActiveTurn = {
       turnId,
@@ -6910,9 +6961,13 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     // closes the mobile teardown window where the server accepted a turn but
     // iOS froze the PWA before the pointer flush. Navigation may detach local
     // observers, but it never invalidates this server-owned turn identity.
-    activeTurnIdRef.current = turnId;
-    activeTurnContextRef.current = { path: submitPath, scopeKey: submitScopeKey };
-    setAiTurnActive(true);
+    if (submitVisible) {
+      activeTurnIdRef.current = turnId;
+      activeTurnContextRef.current = { path: submitPath, scopeKey: submitScopeKey };
+    }
+    companionQueuesRef.current.start(submitThreadKey, turnId);
+    refreshCompanionQueueRef.current();
+    if (submitVisible) setAiTurnActive(true);
     // SN-211: watch this turn for a closed-panel terminal event and start the
     // quiet working affordance. A fresh turn supersedes any prior ready badge.
     watchedTurnIdRef.current = turnId;
@@ -6926,13 +6981,15 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     const visibleSnapshot = snapshot.map((message) =>
       message.id === assistantMessageId ? { ...message, isStreaming: true } : message
     );
-    aiMessagesRef.current = visibleSnapshot;
-    aiMessagesBindingKeyRef.current = `${submitPath}::${submitScopeKey}`;
+    if (submitVisible) {
+      aiMessagesRef.current = visibleSnapshot;
+      aiMessagesBindingKeyRef.current = `${submitPath}::${submitScopeKey}`;
+    }
     const loadedThread = companionLoadedRef.current;
     if (!loadedThread || loadedThread.path !== submitPath || loadedThread.scopeKey !== submitScopeKey) {
       unrestoredSubmitThreadRef.current = submitThreadKey;
     }
-    setAiMessages(visibleSnapshot);
+    if (submitVisible) setAiMessages(visibleSnapshot);
     try {
       const pointerPersisted = await persistCompanionActiveTurn(
         submitPath,
@@ -6999,7 +7056,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
           model: options.providerOverride?.model ?? aiActiveModel,
           // SN-356: read at send time so a mid-session toggle arms/disarms
           // the very next turn on this thread.
-          computerAccess: computerAccessThreadsRef.current.has(submitThreadKey),
+          computerAccess: options.queuedThread?.computerAccess ?? computerAccessThreadsRef.current.has(submitThreadKey),
           images: imageAttachments.map((attachment) => ({
             name: attachment.name,
             path: attachment.path,
@@ -7032,7 +7089,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         updateAiMessage(assistantMessageId, (message) => ({ ...message, isStreaming: false }));
         reattachDiscoveryKeyRef.current = null;
         await reattachOrReconcileTurn(submitPath, submitScopeKey, pointer);
-        return;
+        return true;
       }
       if (!response.ok || payload.error) {
         throw new Error(payload.error ?? "Could not reach Smart Notes AI.");
@@ -7045,7 +7102,18 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       // Accepted: the composer attachments' preview URLs are no longer needed.
       revokeComposerAttachmentUrls(attachments);
       companionTurnTimingRef.current.send(turnId, sendStartedAt, { origin });
+      return true;
     } catch (error) {
+      queueTurnMetaRef.current.delete(turnId);
+      if (options.queueItemId) {
+        const queued = queueState.waiting.find(item => item.id === options.queueItemId);
+        if (queued) queued.retryOf = {
+          id: turnId, prompt: composerPrompt, attachments, error: "Could not send queued message.",
+          threadKey: submitThreadKey, turnId, userMessageId, assistantMessageId,
+        };
+      }
+      companionQueuesRef.current.terminal(turnId, false);
+      refreshCompanionQueueRef.current();
       if (inlineRelayRef.current?.turnId === turnId) {
         inlineRelayRef.current = null;
         options.relayObserver?.onError(error instanceof Error ? error.message : "Could not reach Smart Notes AI.");
@@ -7064,7 +7132,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         activeTurnContextRef.current = null;
       }
       const errorMessage = error instanceof Error ? error.message : "Could not reach Smart Notes AI.";
-      if (submitGeneration === aiSubmitGenerationRef.current) {
+      if (submitVisible && submitGeneration === aiSubmitGenerationRef.current) {
         setAiTurnActive(false);
         updateAiMessage(assistantMessageId, (message) => ({
           ...message,
@@ -7074,29 +7142,103 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         // SN-287: keep the draft + attachments with the turn identity so Retry
         // cannot duplicate a turn the server may already have accepted. Only for
         // the thread still on screen; a cancelled send is not offered for retry.
-        if (
+        if (!options.fromQueue &&
           companionStorePathRef.current === submitPath &&
           companionScopeKeyRef.current === submitScopeKey
         ) {
           retainFailedSend(errorMessage, { turnId, userMessageId, assistantMessageId });
-        } else if (origin === "composer") {
+        } else if (origin === "composer" && !options.fromQueue) {
           revokeComposerAttachmentUrls(attachments);
         }
-      } else if (origin === "composer") {
+      } else if (origin === "composer" && !options.fromQueue) {
         revokeComposerAttachmentUrls(attachments);
       }
+      return false;
     }
   }, [aiActiveModel, aiActiveProviderId, aiAssistantLabel, aiPageTreeContext, aiParentContextMarkdown, aiScope, aiScopeLabel, aiSectionMarkdown, clearCompanionActiveTurnPointer, draft, pdfReader, pdfReaderOpen, paperShellPath, persistCompanionActiveTurn, activeProjectWorkspace, reattachOrReconcileTurn, setAiFailedSend, updateAiMessage, vaultRoot, workspaceSession, workspaceCapability, persistWorkspaceAiScope, deepWorkReadyToSend]);
+
+  pumpCompanionQueueRef.current = (threadKey) => {
+    const dispatch = companionQueuesRef.current.dispatch(threadKey, item => item.run());
+    refreshCompanionQueueRef.current();
+    void dispatch.then(() => {
+      refreshCompanionQueueRef.current();
+      const state = companionQueuesRef.current.get(threadKey);
+      if (!state.activeTurnId && !state.paused && state.waiting.length) {
+        queueMicrotask(() => pumpCompanionQueueRef.current(threadKey));
+      }
+    });
+  };
+  queueTerminalRef.current = (turnId, successful) => {
+    const threadKey = companionQueuesRef.current.terminal(turnId, successful);
+    if (!threadKey) return;
+    const meta = queueTurnMetaRef.current.get(turnId);
+    queueTurnMetaRef.current.delete(turnId);
+    refreshCompanionQueueRef.current();
+    if (!successful) return;
+    if (!meta || (companionStorePathRef.current === meta.path && companionScopeKeyRef.current === meta.scopeKey)) {
+      queueMicrotask(() => pumpCompanionQueueRef.current(threadKey));
+      return;
+    }
+    void (async () => {
+      // A queued turn may finish while its source page is closed. Save its final
+      // answer before starting the next item so history and the durable pointer
+      // remain in order without painting the currently displayed thread.
+      const detailResponse = await fetch(`/api/chat/sessions/${encodeURIComponent(turnId)}?all_scopes=1`, { cache: "no-store" });
+      if (!detailResponse.ok) throw new Error("Could not recover the finished Companion response.");
+      const detail = await detailResponse.json() as {
+        session?: { status?: string };
+        messages?: Array<{ role?: string; content?: string }>;
+        resume_turn_id?: string;
+      };
+      if (detail.session?.status !== "completed") throw new Error("The finished Companion response is not available yet.");
+      const reply = [...(detail.messages ?? [])].reverse().find(message => message.role === "assistant")?.content ?? "";
+      const sidecar = await fetchCompanionSessions(meta.path);
+      const session = getCompanionScopeSession(sidecar, meta.scopeKey);
+      if (!session || session.activeTurn?.turnId !== turnId) throw new Error("The original Companion thread changed before recovery.");
+      const next = setCompanionScopeSession(sidecar, meta.scopeKey, {
+        ...session,
+        activeTurn: null,
+        messages: session.messages.map(message => message.id === meta.assistantMessageId
+          ? { ...message, content: reply || message.content, resumeTurnId: detail.resume_turn_id }
+          : message),
+      });
+      await saveCompanionSessions(meta.path, next);
+      if (companionPageRef.current === meta.path) companionSidecarRef.current = next;
+      pumpCompanionQueueRef.current(threadKey);
+    })().catch(error => {
+      companionQueuesRef.current.fail(threadKey, error instanceof Error ? error.message : "Could not recover the finished response.");
+      refreshCompanionQueueRef.current();
+    });
+  };
+  const handleRemoveQueuedMessage = React.useCallback((threadKey: string, id: string) => {
+    const removed = companionQueuesRef.current.remove(threadKey, id);
+    if (removed) revokeComposerAttachmentUrls(removed.attachments);
+    refreshCompanionQueueRef.current();
+  }, []);
+  const handleResumeCompanionQueue = React.useCallback((threadKey: string) => {
+    companionQueuesRef.current.resume(threadKey);
+    refreshCompanionQueueRef.current();
+    pumpCompanionQueueRef.current(threadKey);
+  }, []);
 
   const handleInlineAiAsk = React.useCallback((request: InlineAiRelayRequest, observer: InlineAiRelayObserver) => {
     const provider = inlineAiTurnProvider(request.speed,
       { providerId: aiActiveProviderId, model: aiActiveModel },
       { providerId: fastLaneProviderId, model: fastLaneModel });
+    const sourceName = { pdf: "PDF", jupyter: "Jupyter", text: "Editor", design: "Design", app: "App" }[request.context.surface];
+    const sourceLocation = request.context.surface === "pdf" && pdfReaderOpen && pdfReader?.page
+      ? `page ${pdfReader.page}`
+      : request.context.surface === "jupyter" && activeJupyterFocus?.activeCellIndex != null
+        ? `cell ${activeJupyterFocus.activeCellIndex + 1}`
+        : request.context.target.toLowerCase();
     void handleAiSubmit(inlineAiRelayPrompt(request.question, request.context, { edit: request.edit }), [], {
       origin: "inline", providerOverride: provider, relayObserver: observer,
       assistantLabel: request.speed === "fast" ? fastLaneModel || fastLaneProviderLabel : undefined,
+      queueSource: `${sourceName} · ${sourceLocation}`,
+      queueText: request.question,
+      queueMode: `${request.speed === "fast" ? "Fast" : "Slow"}${request.edit ? " · Edit" : ""}`,
     });
-  }, [aiActiveModel, aiActiveProviderId, fastLaneModel, fastLaneProviderId, fastLaneProviderLabel, handleAiSubmit]);
+  }, [activeJupyterFocus, aiActiveModel, aiActiveProviderId, fastLaneModel, fastLaneProviderId, fastLaneProviderLabel, handleAiSubmit, pdfReader, pdfReaderOpen]);
 
   // SN-287: Retry re-sends the failed prompt/attachments under the original
   // turn identity (see AiFailedSendRecord). Never runs while a turn is live.
@@ -7138,6 +7280,10 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
     // SN-132: explicit user cancellation is the one path that stops the
     // server-owned turn; clear the durable pointer for its page+scope too.
     const context = activeTurnContextRef.current;
+    if (context) {
+      companionQueuesRef.current.stop(`${context.path}::${context.scopeKey}`);
+      refreshCompanionQueueRef.current();
+    }
 
     aiSubmitGenerationRef.current += 1;
     activeTurnIdRef.current = null;
@@ -7188,18 +7334,12 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       if (!current || current.noteType !== "app") {
         return { ok: false, error: "The companion is only available from a running app page." };
       }
-      if (isCompanionTurnBusyOnThread(activeTurnIdRef.current, activeTurnContextRef.current, {
-        storePath: companionStorePathRef.current,
-        scopeKey: companionScopeKeyRef.current,
-      })) {
-        return { ok: false, error: "The companion is busy with another response. Try again shortly." };
-      }
       const prompt = buildCompanionAppMessagePrompt({ text, payload, appTitle: current.title });
       // Surface the auto-run turn: the desktop sidebar is always mounted; on mobile
       // this opens the AI sheet so the owner sees the injected turn and its reply.
       setAiOpen(true);
-      await handleAiSubmit(prompt);
-      return { ok: true };
+      const accepted = await handleAiSubmit(prompt, [], { origin: "app", queueSource: "App" });
+      return accepted ? { ok: true } : { ok: false, error: "The Companion queue is full or unavailable." };
     },
     [handleAiSubmit]
   );
@@ -7895,6 +8035,9 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
       storePath: companionStorePath,
       scopeKey: companionScopeKey,
     });
+  void companionQueueVersion;
+  const displayedThreadKey = `${companionStorePath}::${companionScopeKey}`;
+  const displayedQueueState = companionQueuesRef.current.get(displayedThreadKey);
   const displayedCellWakes = selectThreadCellWakeItems(
     companionCellWakes,
     { storePath: companionStorePath, scopeKey: companionScopeKey },
@@ -7931,6 +8074,12 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
         : "Loading the Companion conversation…"
       : undefined,
     isTurnActive: displayedTurnActive,
+    queuedMessages: [...displayedQueueState.waiting],
+    queuePaused: displayedQueueState.paused,
+    queueError: displayedQueueState.error,
+    queueDispatching: displayedQueueState.dispatching,
+    onRemoveQueuedMessage: (id: string) => handleRemoveQueuedMessage(displayedThreadKey, id),
+    onResumeQueue: () => handleResumeCompanionQueue(displayedThreadKey),
     providers: aiProviders,
     activeProviderId: aiActiveProviderId,
     verboseEnabled: aiVerboseEnabled,
@@ -7969,7 +8118,7 @@ export function ReliableNotebookShell({ initialVault, initialClosedNotebooks = [
 
   return (
     <main className="h-screen overflow-hidden bg-background text-foreground" data-testid="app-shell" data-paper-inline={paperInline ? "true" : undefined} data-paper-dock={paperDock ? "true" : undefined}>
-      {draft?.path && <InlineAiPopover pagePath={draft.path} onAsk={handleInlineAiAsk} onOpenCompanion={() => setAiOpen(true)} />}
+      {draft?.path && <InlineAiPopover pagePath={draft.path} onAsk={handleInlineAiAsk} onOpenCompanion={() => setAiOpen(true)} queueFull={displayedQueueState.waiting.length >= 3} queueBusy={displayedTurnActive || displayedQueueState.paused || displayedQueueState.waiting.length > 0} />}
       <PdfRecordPanel onOpenNote={(path) => { void closePdfReader().then((closed) => { if (closed) handleSidebarOpenPage(path); }); }} />
       <input
         ref={docxImportInputRef}
