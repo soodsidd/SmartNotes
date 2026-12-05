@@ -2,7 +2,7 @@
  * Custom Next.js server for smart-notes.
  * - Hosts the Next app on PORT (default 3002)
  * - Serves the vault folder under /vault/* (static images for pasted assets)
- * - Routes /api/chat/* + Socket.IO to @repo/cli-chat (floating chat bubble)
+ * - Routes /api/chat/* + Socket.IO to the local packages/cli-chat module
  */
 
 const http = require('http');
